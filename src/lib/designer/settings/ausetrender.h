@@ -1,0 +1,171 @@
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+// $Id: ausetrender.h,v 1.8 2022/05/19 15:27:21 daveh Exp $
+// Copyright (c) 2022 Hazeron Freehold LLC
+// Portions copyright (c) 2026 OpenShores
+// All rights reserved.
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+#ifndef AuSetRender_H
+#define AuSetRender_H
+
+#include <QList>
+#include <QWidget>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QPushButton;
+class QSlider;
+
+class AuSetRender : public QWidget
+{
+	Q_OBJECT;
+private:
+	// Widgets
+	QSlider*							buildingViewRangeSlider;
+	QComboBox*							cbdrawme;
+	QCheckBox*							ckbumpmapseas;
+	QCheckBox*							ckdrawframedpics;
+	QCheckBox*							ckdrawgun;
+	QCheckBox*							ckdrawhelmethud;
+	QCheckBox*							ckdrawneb;
+	QCheckBox*							ckdrawprecip;
+	QCheckBox*							ckdrawspecks;
+	QCheckBox*							ckdrawsky;
+	QSlider*							cloudsSlider;
+	QComboBox*							m_CloudMode;
+	QComboBox*							m_CloudVolumeScale;
+	QLabel*								m_CloudVolumeScaleLabel;
+	QComboBox*							m_NebulaQuality;
+	QLabel*								m_NebulaQualityLabel;
+	QComboBox*							m_WormholeQuality;
+	QLabel*								m_WormholeQualityLabel;
+	QSlider*							framedPictureSizeSlider;
+	QSlider*							groundTextureSizeSlider;
+	QSlider*							plantTextureSizeSlider;
+	QSlider*							mapQualSlider;
+	QSlider*							maxLightsSlider;
+	QSlider*							detailedTerrainRangeSlider;
+	QSlider*							rockViewRangeSlider;
+	QSlider*							grassSlider;
+	QSlider*							grassViewRangeSlider;
+	QSlider*							shrubViewRangeSlider;
+	QSlider*							treeViewRangeSlider;
+	QLabel*								m_BuildingViewRange;
+	QLabel*								m_Clouds;
+	QLabel*								m_DetailedTerrainRange;
+	QLabel*								m_FoVLabel;
+	QSlider*							m_FoVSlider;
+	QLabel*								m_FramedPictureSize;
+	QLabel*								m_GrassViewRange;
+	QLabel*								m_GroundCoverQuantity;
+	QLabel*								m_GroundTextureSize;
+	QLabel*								m_MaxLightsLabel;
+	QLabel*								m_OpenGLInfo;
+	QLabel*								m_PlantTextureSize;
+	QLabel*								m_RockViewRange;
+	QLabel*								m_ShrubViewRange;
+	QCheckBox*							m_SkyBoxMipmap;
+	QLabel*								m_SkyBoxSizeLabel;
+	QSlider*							m_SkyBoxSizeSlider;
+	QLabel*								m_TreeViewRange;
+	QLabel*								m_WorldMapQuality;
+	QCheckBox*							m_PerPixelCheck;
+	QCheckBox*							m_ShadowsCheck;
+	QCheckBox*							m_ShadowMapsCheck;
+	QList<QWidget*>						m_GlossWidgets;
+	QList<QWidget*>						m_ShadowWidgets;
+	QList<QWidget*>						m_ShadowMapWidgets;
+	QLabel*								m_ShadowDistanceLabel;
+	QList<QCheckBox*>					m_ShadowCasterChecks;
+	QLabel*								m_ShadowBiasLabel;
+	QLabel*								m_ShadowCreatureDistanceLabel;
+	QLabel*								m_ShadowPlantDistanceLabel;
+	QLabel*								m_ShadowGrassDistanceLabel;
+	QLabel*								m_ShadowLightsLabel;
+	QLabel*								m_SkinGlossLabel;
+	QLabel*								m_ClothGlossLabel;
+	QLabel*								m_HairGlossLabel;
+
+public:
+	AuSetRender(bool glContextOk, QWidget *parent=0);
+	~AuSetRender();
+
+	void SetOpenGLInfo(int textureUnits, int uniformLocs);
+
+protected slots:
+	void FieldOfViewChanged(int value);
+	void FramedPictureSizeChanged(int value);
+	void GroundTextureSizeChanged(int value);
+	void LowMemoryDefault();
+	void MaxGraphicsDefault();
+	void PlantBranchMaxSegsChanged(int value);
+	void PlantTextureSizeChanged(int value);
+	void QueryOpenGLVersions();
+	void ResetDefault();
+	void SetBuildingViewRange(int value);
+	void SetBumpMapSeas(int value);
+	void SetCloudMode(int index);
+	void SetClouds(int value);
+	void SetCloudVolumeScale(int index);
+	void SetWaterMode(int index);
+	void SetGiantMode(int index);
+	void SetAtmMode(int index);
+	void SetBeltMode(int index);
+	void SetNebulaMode(int index);
+	void SetNebulaQuality(int index);
+	void SetWormholeMode(int index);
+	void SetWormholeQuality(int index);
+	void SetFrameRateCap(int index);
+	void SetDetailedTerrainRange(int value);
+	void SetDivTexels(int value);
+	void SetDrawBody(int value);
+	void SetDrawFramedPictures(int value);
+	void SetDrawGun(int value);
+	void SetDrawHelmetHUDAlways(int value);
+	void SetDrawNebulaCloud(int value);
+	void SetDrawSpecks(int value);
+	void SetDrawSkyBox(int value);
+	void SetDrawWeatherEffects(int value);
+	void SetGrassViewRange(int value);
+	void SetGroundCoverQty(int value);
+	void SetMaxLights(int value);
+	void SetRockViewRange(int value);
+	void SetShrubViewRange(int value);
+	void SetSkyBoxMipmap(int value);
+	void SetSkyBoxSize(int value);
+	void SetTreeViewRange(int value);
+	void SetUseClassicLoadingAnimation(int value);
+	void TreeTrunkMinDiaChanged(const QString& value);
+	void TreeTrunkFacesChanged(int value);
+	void TreeTrunkMaxSegsChanged(int value);
+	void SetPerPixelLighting(int value);
+	void SetShadows(int value);
+	void SetShadowMaps(int value);
+	void SetShadowMapSize(int index);
+	void SetShadowMapSoftness(int index);
+	void SetShadowCache(int index);
+	void SetShadowTerrainLod(int index);
+	void SetTerrainDetail(int index);
+	void SetOcclusionCulling(int index);
+	void SetShadowDistance(int value);
+	void SetShadowBias(int value);
+	void SetShadowsDebug(int value);
+	void SetRenderCounters(int value);
+	void SetShadowCasters();
+	void SetShadowSecondSun(int value);
+	void SetShadowLights(int value);
+	void SetShadowCreatureDistance(int value);
+	void SetShadowPlantDistance(int value);
+	void SetShadowGrassDistance(int value);
+	void SetNewFlora(int value);
+	void SetTerrainBlending(int value);
+	void SetClassicGroundTextures(int value);
+	void SetMipmapGroundTextures(int value);
+	void SetSkinGloss(int value);
+	void SetClothGloss(int value);
+	void SetHairGloss(int value);
+	void UpdateShadowControls();
+};
+
+#endif // AuSetRender_H

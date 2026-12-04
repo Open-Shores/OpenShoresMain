@@ -1,0 +1,98 @@
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+// $Id: AnimalRingworld.v.glsl,v 1.2 2019/10/02 14:55:02 daveh Exp $
+// Copyright (c) 2026 Hazeron Freehold LLC
+// Portions copyright (c) 2026 OpenShores
+// All rights reserved.
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+#version 150
+
+#ifndef PER_PIXEL_LIGHTING
+#SunLightRingworld
+#endif
+
+uniform vec4							glowAlpha;				// Glow color added to lit color(rgb). Alpha of vertColor(a).
+#ifndef PER_PIXEL_LIGHTING
+uniform LightSources					light;					// Light sources.
+#endif
+uniform mat4							mv;						// Model view matrix.
+uniform mat4							p;						// Projection matrix.
+uniform mat4							bM[MAX_ANIMAL_BONES];	// 4x4 bone matrices
+
+in vec4									positionShine;			// Incoming vertex location (xyz) and shininess (w).
+in vec4									normalReflect;			// Incoming vertex normal (xyz) and reflectiveness (w).
+in vec4									boneIndex;
+in vec4									boneWeight;
+
+in vec4									texCoordTopBottomIn;	// Incoming texture coordinate top (xy) and bottom (yz)
+in vec4									texCoordDetailBlendIn;	// Detail tex coord (xy), top to bottom blend (z), detail blend (w)
+
+#ifdef PER_PIXEL_LIGHTING
+out vec4								vertLitScale;
+out float								vertLitShininess;
+out float								vertLitReflectiveness;
+out vec3								vertLitP;
+out vec3								vertLitN;
+#else
+out vec4								vertColor;				// Outgoing vertex color.
+#endif
+out vec4								texCoordTopBottom;		// Outgoing texture coordinate top (xy) and bottom (yz)
+out vec4								texCoordDetailBlend;	// Detail tex coord (xy), top to bottom blend (z), detail blend (w)
+
+uniform mat4							cloakEye;
+out vec4								vertCloakP;
+
+void main()
+{
+	// Project this vertex through the applicable bone matrices.
+	vec4 netPosition = vec4(0,0,0,0);
+	vec3 netNormal = vec3(0,0,0);
+	for(int ib=0; ib<4; ib++)
+	{
+		if(boneWeight[ib] != 0)
+		{
+			// Bone weight is not zero.
+			// We allow for zero weight because most vertices are affected by only one bone.
+			// NOTE: The vertex must reference at least one bone.
+			// NOTE: The sum of the bone weights at this vertex must add up to 1.
+			int index = int(boneIndex[ib]);
+			vec4 bonePosition = bM[index] * vec4(positionShine.xyz,1);
+
+			// Assumes no scaling in matrix, just rotation and translation.
+			mat3 rotate = mat3(bM[index]);
+			vec3 boneNormal = rotate * normalReflect.xyz;
+
+			// net values are weighted according to bone weights. This calculation
+			// assumes all boneWeights at this vertex add up to 1.
+			netPosition += boneWeight[ib] * bonePosition;
+			netNormal += boneWeight[ib] * boneNormal;
+		}
+	}
+
+	// Normal is likely to need normalizing after bone projections.
+	netNormal = normalize(netNormal);
+
+	// Calculate vertex position in eye space.
+	gl_Position = mv * netPosition;
+
+	// Calculate lighting using eye space position and normal.
+	vec4 eyeN = normalize(mv * vec4(netNormal, 1) - mv * vec4(0,0,0,1));	// Surface normal in eye space.
+#ifdef PER_PIXEL_LIGHTING
+	vertLitScale = vec4(1, 1, 1, glowAlpha.a);
+	vertLitShininess = positionShine.w;
+	vertLitReflectiveness = normalReflect.w;
+	vertLitP = gl_Position.xyz;
+	vertLitN = eyeN.xyz;
+#else
+	vertColor = vec4(computeLighting(light, positionShine.w, normalReflect.w, gl_Position.xyz, eyeN.xyz), glowAlpha.a);
+	vertColor.rgb = min(vertColor.rgb + glowAlpha.rgb, vec3(1.5, 1.5, 1.5));
+#endif
+
+	vertCloakP = vec4((cloakEye * gl_Position).xyz, 1. - abs(dot(eyeN.xyz, -gl_Position.xyz/max(length(gl_Position.xyz), 1e-6))));
+
+	gl_Position = p * gl_Position;
+
+	// Pass unmodified texture coordinates to fragment shader.
+	texCoordTopBottom = texCoordTopBottomIn;	
+	texCoordDetailBlend = texCoordDetailBlendIn;
+}

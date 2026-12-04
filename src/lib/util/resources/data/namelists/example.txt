@@ -1,0 +1,59 @@
+title = "Example"
+
+# yes: men and women get first names from separate lists.
+# no: everyone draws from all first names.
+by_sex = yes
+
+character_names = {
+
+
+    anglo = {
+        weight = 40
+        first_names_male = { "James" "Thomas" "Arthur" "William" "Henry" "Edward" "Samuel" }
+        first_names_female = { "Mary" "Eleanor" "Grace" "Alice" "Margaret" "Rose" "Clara" }
+        last_names = { "Whitfield" "Harrow" "Cole" "Ashby" "Turner" "Fletcher" "Lowell" }
+    }
+
+    nordic = {
+        weight = 30
+        first_names_male = { "Torvan" "Eskil" "Leif" "Sten" "Ivar" "Halvard" }
+        first_names_female = { "Sigrun" "Alva" "Ingrid" "Solveig" "Freya" "Liv" }
+        last_names = { "Brandt" "Holm" "Lund" "Strand" "Berg" "Dahl" }
+    }
+
+    spacer = {
+        weight = 30
+        first_names_male = { "Ronan" "Kade" "Orrin" "Cass" "Vance" }
+        first_names_female = { "Vex" "Lyra" "Nova" "Sable" "Wren" }
+    }
+
+
+    last_names = { "Okoro" "Varga" "Lindqvist" "Moreau" "Castell" "Quill" }
+}
+
+system_names = { names = { "Corvus" "Lantern" "Vesper" "Calder" "Orison" } }
+sector_names = { names = { "Outer Reach" "Drift" "Farmark" "The Hollows" } }
+ship_names = {
+    names  = { "Endeavour" "Quiet Resolve" "Lantern" "Ironwake" "Stormkin" "Wayfarer" }
+    prefix = { "ISS " "Star" }
+    suffix = { " II" " of the Reach" }
+}
+
+affixes = {
+    prefix = { "Far " "Old " }
+    suffix = { " Prime" " Major" }
+    prefix_chance = 10
+    suffix_chance = 15
+    both_chance = 5
+}
+
+city_names = {
+    city_names  = { "Ashford" "Kestrel" "Milltown" "Harbor" "Redwater" "Stonebridge" }
+    city_prefix = { "New " "Port " "Fort " "Neo" }
+    city_suffix = { "ton" "haven" "burg" "field" }
+
+    # Percent of city names with only a prefix, only a suffix, or both.
+    prefix_chance = 10
+    suffix_chance = 15
+    both_chance = 5
+}

@@ -1,0 +1,291 @@
+name: ${COMPOSE_PROJECT_NAME}
+
+x-server-environment: &server-environment
+  AU_LOGIN_SERVER: login-worker
+  AU_MAIL_SERVER: mail-worker
+  AU_LOGIN_DB_HOST: postgres
+  AU_MAIL_DB_HOST: postgres
+  AU_UNIVERSE_DB_HOST: postgres
+  AU_DB_PASSWORD: ${AU_DB_PASSWORD}
+  AU_PUBLIC_ENDPOINTS: "1"
+  AU_PASSWORD_ITERATIONS: "${PASSWORD_ITERATIONS:-310000}"
+
+x-server: &server
+  image: ${SERVER_IMAGE}
+  pull_policy: never
+  restart: unless-stopped
+  stop_grace_period: 30m
+  working_dir: /var/lib/openshores
+  environment: *server-environment
+  networks:
+    - server
+  extra_hosts:
+    - "login.openshores.net:${SERVER_NETWORK_PREFIX}.11"
+    - "mail.openshores.net:${SERVER_NETWORK_PREFIX}.12"
+    - "scene.openshores.net:${SERVER_NETWORK_PREFIX}.13"
+  logging:
+    driver: local
+    options:
+      max-size: 20m
+      max-file: "3"
+
+services:
+  web:
+    image: ${WEB_IMAGE:-openshores-web:local}
+    pull_policy: never
+    build:
+      context: ${WEB_BUILD_CONTEXT:-./web}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      AU_LOGIN_SERVER: login-worker
+      AU_ACCOUNT_REGISTRATION: "1"
+      AU_WEBMASTER_PASSWORD: ${SERVER_LOGIN_PASSWORD}
+    ports:
+      - target: 80
+        published: "${WEB_PORT:-80}"
+        host_ip: "${WEB_BIND_ADDRESS:-127.0.0.1}"
+        protocol: tcp
+    volumes:
+      - web-reports:/var/lib/openshores/reports:ro
+    depends_on:
+      empire-standings:
+        condition: service_started
+      avatar-reports:
+        condition: service_started
+    networks:
+      - server
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 5 http://127.0.0.1/cgi-bin/health.cgi | grep -qx ok"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "3"
+
+  empire-standings: &web-report
+    image: ${WEB_IMAGE:-openshores-web:local}
+    pull_policy: never
+    build:
+      context: ${WEB_BUILD_CONTEXT:-./web}
+    restart: unless-stopped
+    entrypoint: ["/opt/openshores/bin/report-scheduler", "standings"]
+    user: "1000:1000"
+    working_dir: /var/lib/openshores
+    stop_signal: SIGTERM
+    environment:
+      AU_UNIVERSE_DB_HOST: postgres
+      AU_LOGIN_DB_HOST: postgres
+      AU_DB_PASSWORD: ${AU_DB_PASSWORD}
+      HOME: /home/openshores
+      QT_QPA_PLATFORM: offscreen
+      REPORT_INTERVAL_MINUTES: ${REPORT_INTERVAL_MINUTES:-20}
+    networks:
+      - server
+    volumes:
+      - web-reports:/var/lib/openshores/reports
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "3"
+
+  avatar-reports:
+    <<: *web-report
+    entrypoint: ["/opt/openshores/bin/report-scheduler", "avatars"]
+
+  postgres:
+    image: ${POSTGRES_IMAGE}
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: deploy/server/postgres/Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      AU_DB_OWNER_PASSWORD: ${AU_DB_OWNER_PASSWORD}
+      AU_DB_PASSWORD: ${AU_DB_PASSWORD}
+      SERVER_LOGIN_PASSWORD: ${SERVER_LOGIN_PASSWORD}
+      CREATE_LOCAL_PLAYER: ${CREATE_LOCAL_PLAYER}
+      LOCAL_PLAYER_NAME: ${LOCAL_PLAYER_NAME}
+      LOCAL_PLAYER_PASSWORD: ${LOCAL_PLAYER_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - server
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --host 127.0.0.1 --username postgres --dbname auLogin"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "3"
+
+  login-master:
+    <<: *server
+    command: ["/opt/openshores/bin/AuLoginServer", "-master"]
+    ports:
+      - "${BIND_ADDRESS}:16757:16757/tcp"
+    networks:
+      server:
+        ipv4_address: ${SERVER_NETWORK_PREFIX}.11
+        aliases:
+          - login.openshores.net
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qx 'Server Map' aulogin.txt"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  login-worker:
+    <<: *server
+    command:
+      - /opt/openshores/bin/AuLoginServer
+      - -n${PUBLIC_HOST}
+      - -p${LOGIN_WORKER_PORT}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      login-master:
+        condition: service_started
+    ports:
+      - "${BIND_ADDRESS}:${LOGIN_WORKER_PORT}:16757/tcp"
+    healthcheck:
+      test: ["CMD", "/opt/openshores/bin/health-port", "16757"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mail-master:
+    <<: *server
+    command: ["/opt/openshores/bin/AuMailServer", "-master"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      login-master:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDRESS}:16758:16758/tcp"
+    networks:
+      server:
+        ipv4_address: ${SERVER_NETWORK_PREFIX}.12
+        aliases:
+          - mail.openshores.net
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qx 'Server Map' aumail.txt"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  mail-worker:
+    <<: *server
+    command:
+      - /opt/openshores/bin/AuMailServer
+      - -n${PUBLIC_HOST}
+      - -p${MAIL_WORKER_PORT}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      login-master:
+        condition: service_healthy
+      mail-master:
+        condition: service_started
+    ports:
+      - "${BIND_ADDRESS}:${MAIL_WORKER_PORT}:16758/tcp"
+    healthcheck:
+      test: ["CMD", "/opt/openshores/bin/health-port", "16758"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  scene-master:
+    <<: *server
+    image: ${COMPOSE_PROJECT_NAME}-scene-master:${SERVER_BUILD_CONFIG:-debug}
+    build:
+      context: ./environments
+      dockerfile: scene-master.Dockerfile
+      args:
+        SERVER_IMAGE: ${SERVER_IMAGE}
+        DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT:?DEPLOY_ENVIRONMENT must be local or production}
+    command:
+      - /opt/openshores/bin/AuSceneServer
+      - =/etc/openshores/scene-master
+      - -master
+      - -m16762
+      - -lu1s0
+      - -w${SERVER_LOGIN_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      login-worker:
+        condition: service_healthy
+      mail-worker:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDRESS}:16759:16759/tcp"
+    networks:
+      server:
+        ipv4_address: ${SERVER_NETWORK_PREFIX}.13
+        aliases:
+          - scene.openshores.net
+    healthcheck:
+      test: ["CMD", "/opt/openshores/bin/health-port", "16756", "16759"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  scene-manager:
+    <<: *server
+    command:
+      - /opt/openshores/bin/AuSceneServer
+      - -manager
+      - -n${PUBLIC_HOST}
+      - -p${SCENE_MANAGER_PORT}
+      - -m16762
+      - -sscene-master
+      - -lu1s1
+      - -w${SERVER_LOGIN_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      login-worker:
+        condition: service_healthy
+      scene-master:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDRESS}:${SCENE_MANAGER_PORT}:${SCENE_MANAGER_PORT}/tcp"
+    healthcheck:
+      test: ["CMD", "/opt/openshores/bin/health-port", "16756", "${SCENE_MANAGER_PORT}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+networks:
+  server:
+    name: ${COMPOSE_PROJECT_NAME}-network
+    ipam:
+      config:
+        - subnet: ${SERVER_NETWORK_PREFIX}.0/24
+          ip_range: ${SERVER_NETWORK_PREFIX}.128/25
+
+volumes:
+  web-reports:
+    name: ${COMPOSE_PROJECT_NAME}-web-reports
+  design-share:
+    name: ${COMPOSE_PROJECT_NAME}-design-share
+  postgres-data:
+    name: ${POSTGRES_VOLUME}

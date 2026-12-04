@@ -1,0 +1,15774 @@
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+// $Id: auglsl.cpp,v 1.183 2022/02/19 18:29:53 daveh Exp $
+// Copyright (c) 2022 Hazeron Freehold LLC
+// Portions copyright (c) 2026 OpenShores
+// All rights reserved.
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+#include "auglsl.h"
+#include <QStringList>
+#include <QHash>
+#include <QMap>
+#include <QMutex>
+#include <QOpenGLContext>
+#include <QVector>
+#include <algorithm>
+#include <QAtomicInt>
+//
+#include "augleffects.h"
+#include "auglslerr.h"
+#include "auscface.h"
+#include "hashpack.h"
+#include <QCursor>
+#include <QGuiApplication>
+#include <QFile>
+
+static bool s_LightShadowUnitOk = true;
+static bool s_LookUnitOk = false;
+
+static const int LookUnit = 18;
+static const int LookAcross = 256;
+static const int LookTexels = 8;
+
+struct LookTexture
+{
+	AuOpenGLFunctions*	gl;
+	GLuint				tex;
+	int					rows;
+	int					sent;
+};
+
+static QVector<LookTexture> s_LookTextures;
+
+const bool s_DebugGLSL = false;									// Set true to see debug messages generated in this file.
+
+// Compressed source loaded from glsl.har. Only contains data during Initialize.
+QHash<QString, QByteArray>	s_GLSLProgramSrc;
+
+static GLuint s_LandBuffer = 0;
+
+void AuGLSLLandData(AuOpenGLFunctions& GLf, const float* block)
+{
+	if(!s_LandBuffer)
+	{
+		GLf.glGenBuffers(1, &s_LandBuffer);
+		GLf.glBindBuffer(GL_UNIFORM_BUFFER, s_LandBuffer);
+		GLf.glBufferData(GL_UNIFORM_BUFFER, 48, 0, GL_DYNAMIC_DRAW);
+	}
+	GLf.glBindBuffer(GL_UNIFORM_BUFFER, s_LandBuffer);
+	GLf.glBufferSubData(GL_UNIFORM_BUFFER, 0, 48, block);
+	GLf.glBindBufferBase(GL_UNIFORM_BUFFER, 7, s_LandBuffer);
+}
+
+void AuGLSLHoldSource(bool hold)
+{
+	if(hold)
+		Hashpack::ReadFiles(":glsl.har", s_GLSLProgramSrc);
+	else
+		s_GLSLProgramSrc.clear();
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLVAO::CreateForLines(AuOpenGLFunctions& GLf, const AuPointArray& verts, bool closeBoundary, GLenum usage)
+{
+	if(verts.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of vertices in the vertex array object.
+	int vertices = verts.count();
+	if(closeBoundary)
+	{
+		// Caller wants the boundary closed.
+		if(verts.first() != verts.last())
+			vertices++;				// An additional vertex is needed to close the boundary.
+		else
+			closeBoundary = false;	// Boundary is already closed.
+	}
+
+	// Copy vertices into gl array buffer.
+	// This array buffer corresponds literally to the 'in vec4 position' variable in the vertex shader.
+	GLfloat* position = new GLfloat[vertices*4];
+
+	unsigned int pidx = 0;
+	for(AuPointArray::const_iterator ti = verts.constBegin(); ti != verts.constEnd(); ti++)
+	{
+		position[pidx++] = (float)(*ti).x;
+		position[pidx++] = (float)(*ti).y;
+		position[pidx++] = (float)(*ti).z;
+		position[pidx++] = (float)1;
+	}
+
+	if(closeBoundary)
+	{
+		position[pidx++] = (float)verts.first().x;
+		position[pidx++] = (float)verts.first().y;
+		position[pidx++] = (float)verts.first().z;
+		position[pidx++] = (float)1;
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 1);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] position;
+}
+
+void AuGLVAO::CreateForSprites(AuOpenGLFunctions& GLf, const QList<AuPointAlpha>& verts, GLenum usage)
+{
+	if(verts.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of vertices in the vertex array object.
+	int vertices = verts.count();
+
+	// Copy vertices into gl array buffer.
+	// This array buffer corresponds literally to the 'in vec4 position' variable in the vertex shader.
+	GLfloat* position = new GLfloat[vertices*4];
+
+	unsigned int pidx = 0;
+	for(QList<AuPointAlpha>::const_iterator ti = verts.constBegin(); ti != verts.constEnd(); ti++)
+	{
+		position[pidx++] = (float)(*ti).x;
+		position[pidx++] = (float)(*ti).y;
+		position[pidx++] = (float)(*ti).z;
+		position[pidx++] = (float)(*ti).m_Alpha;
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 1);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] position;
+}
+
+void AuGLVAO::CreateForSpriteSizeColor(AuOpenGLFunctions& GLf, const QList<AuScPoint>& verts, GLenum usage)
+{
+	if(verts.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of vertices in the vertex array object.
+	int vertices = verts.count();
+
+	// Copy vertices into gl array buffer.
+	// This array buffer corresponds literally to the 'in vec4 position' variable in the vertex shader.
+	GLfloat* position = new GLfloat[vertices*4];
+	GLfloat* color = new GLfloat[vertices*4];
+
+	unsigned int pidx = 0;
+	unsigned int cidx = 0;
+	for(QList<AuScPoint>::const_iterator ti = verts.constBegin(); ti != verts.constEnd(); ti++)
+	{
+		position[pidx++] = (float)(*ti).x;
+		position[pidx++] = (float)(*ti).y;
+		position[pidx++] = (float)(*ti).z;
+		position[pidx++] = (*ti).EffectIntensity();		// This is the sprite size.
+
+		// Sprite color comes from the glow component of the point, including alpha.
+		color[cidx++] = (float)(*ti).Glow().redF();
+		color[cidx++] = (float)(*ti).Glow().greenF();
+		color[cidx++] = (float)(*ti).Glow().blueF();
+		color[cidx++] = (float)(*ti).Glow().alphaF();
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 2);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for colors and copy data into buffer
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, cidx*sizeof(GLfloat), color, usage);
+	GLf.glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] position;
+	delete [] color;
+}
+
+void AuGLVAO::CreateForSc(AuOpenGLFunctions& GLf, const AuScTriRenderList& tris, GLenum usage, quint8 effect)
+{
+	//if(s_DebugGLSL)
+		//qDebug() << "AuGLVAO::CreateForSc tris" << tris.count();
+	if(tris.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Count triangles that will be used.
+	int triCount = 0;
+	for(AuScTriRenderList::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+		if(ti.key() == effect)
+			triCount++;
+	if(!triCount)
+		return;	// None of the triangles have the surface effect.
+
+	// Store count of triangles in the vertex array object.
+	int vertices = triCount*3;
+
+	// Copy surface triangles into gl array buffers.
+	GLfloat* positionShine = new GLfloat[vertices*4];
+	GLfloat* normalReflect = new GLfloat[vertices*4];
+	GLfloat* texCoordIndex = new GLfloat[vertices*4];
+	GLfloat* texEffectAppl = new GLfloat[vertices*4];
+	GLfloat* paintBuf = new GLfloat[vertices*4];
+	GLfloat* glowBuf = new GLfloat[vertices*4];
+
+	unsigned int pidx = 0;
+	unsigned int nidx = 0;
+	unsigned int tidx = 0;
+	unsigned int eidx = 0;
+	unsigned int aidx = 0;
+	unsigned int gidx = 0;
+	for(AuScTriRenderList::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+	{
+		if(ti.key() != effect)
+			continue;
+
+		// Get paint color, which could have come from the theme. That substitution was done when the render tris were collected.
+		QColor paintColor((*ti).Paint());
+		float lookW = ((*ti).EffectAppl() ? 1.f : 0.f) + (s_LookUnitOk ? 2.f*(*ti).Look().id : 0.f);
+
+		// Vertex 0
+		positionShine[pidx++] = (float)(*ti).V0().x;
+		positionShine[pidx++] = (float)(*ti).V0().y;
+		positionShine[pidx++] = (float)(*ti).V0().z;
+		positionShine[pidx++] = (*ti).Shine();
+
+		AuPoint n0((*ti).V0().m_N);	// Normalize normals.
+		n0.Unit();
+		normalReflect[nidx++] = (float)n0.x;
+		normalReflect[nidx++] = (float)n0.y;
+		normalReflect[nidx++] = (float)n0.z;
+		normalReflect[nidx++] = (*ti).Reflectivity();
+
+		texCoordIndex[tidx++] = (*ti).V0().m_Tx;
+		texCoordIndex[tidx++] = (*ti).V0().m_Ty;
+		texCoordIndex[tidx++] = (*ti).TextureIndex();
+		texCoordIndex[tidx++] = (*ti).Opacity();
+
+		texEffectAppl[eidx++] = (*ti).V0().EffectTx();
+		texEffectAppl[eidx++] = (*ti).V0().EffectTy();
+		texEffectAppl[eidx++] = (*ti).V0().EffectIntensity();
+		texEffectAppl[eidx++] = lookW;
+
+		paintBuf[aidx++] = paintColor.redF();
+		paintBuf[aidx++] = paintColor.greenF();
+		paintBuf[aidx++] = paintColor.blueF();
+		paintBuf[aidx++] = paintColor.alphaF();
+
+		//if((*ti).V0().Glow().redF() > 0)
+			//qDebug() << "red glow" << (*ti).V0().Glow().redF() << "at" << (*ti).V0().x << (*ti).V0().y << (*ti).V0().z;
+		glowBuf[gidx++] = (*ti).V0().Glow().redF();
+		glowBuf[gidx++] = (*ti).V0().Glow().greenF();
+		glowBuf[gidx++] = (*ti).V0().Glow().blueF();
+		glowBuf[gidx++] = (*ti).SelfIllumination();
+
+		// Vertex 1
+		positionShine[pidx++] = (float)(*ti).V1().x;
+		positionShine[pidx++] = (float)(*ti).V1().y;
+		positionShine[pidx++] = (float)(*ti).V1().z;
+		positionShine[pidx++] = (*ti).Shine();
+
+		AuPoint n1((*ti).V1().m_N);	// Normalize normals.
+		n1.Unit();
+		normalReflect[nidx++] = (float)n1.x;
+		normalReflect[nidx++] = (float)n1.y;
+		normalReflect[nidx++] = (float)n1.z;
+		normalReflect[nidx++] = (*ti).Reflectivity();
+
+		texCoordIndex[tidx++] = (*ti).V1().m_Tx;
+		texCoordIndex[tidx++] = (*ti).V1().m_Ty;
+		texCoordIndex[tidx++] = (*ti).TextureIndex();
+		texCoordIndex[tidx++] = (*ti).Opacity();
+
+		texEffectAppl[eidx++] = (*ti).V1().EffectTx();
+		texEffectAppl[eidx++] = (*ti).V1().EffectTy();
+		texEffectAppl[eidx++] = (*ti).V1().EffectIntensity();
+		texEffectAppl[eidx++] = lookW;
+
+		paintBuf[aidx++] = paintColor.redF();
+		paintBuf[aidx++] = paintColor.greenF();
+		paintBuf[aidx++] = paintColor.blueF();
+		paintBuf[aidx++] = paintColor.alphaF();
+
+		//if((*ti).V1().Glow().redF() > 0)
+			//qDebug() << "red glow" << (*ti).V1().Glow().redF() << "at" << (*ti).V1().x << (*ti).V1().y << (*ti).V1().z;
+		glowBuf[gidx++] = (*ti).V1().Glow().redF();
+		glowBuf[gidx++] = (*ti).V1().Glow().greenF();
+		glowBuf[gidx++] = (*ti).V1().Glow().blueF();
+		glowBuf[gidx++] = (*ti).SelfIllumination();
+
+		// Vertex 2
+		positionShine[pidx++] = (float)(*ti).V2().x;
+		positionShine[pidx++] = (float)(*ti).V2().y;
+		positionShine[pidx++] = (float)(*ti).V2().z;
+		positionShine[pidx++] = (*ti).Shine();
+
+		AuPoint n2((*ti).V2().m_N);	// Normalize normals.
+		n2.Unit();
+		normalReflect[nidx++] = (float)n2.x;
+		normalReflect[nidx++] = (float)n2.y;
+		normalReflect[nidx++] = (float)n2.z;
+		normalReflect[nidx++] = (*ti).Reflectivity();
+
+		texCoordIndex[tidx++] = (*ti).V2().m_Tx;
+		texCoordIndex[tidx++] = (*ti).V2().m_Ty;
+		texCoordIndex[tidx++] = (*ti).TextureIndex();
+		texCoordIndex[tidx++] = (*ti).Opacity();
+
+		texEffectAppl[eidx++] = (*ti).V2().EffectTx();
+		texEffectAppl[eidx++] = (*ti).V2().EffectTy();
+		texEffectAppl[eidx++] = (*ti).V2().EffectIntensity();
+		texEffectAppl[eidx++] = lookW;
+
+		paintBuf[aidx++] = paintColor.redF();
+		paintBuf[aidx++] = paintColor.greenF();
+		paintBuf[aidx++] = paintColor.blueF();
+		paintBuf[aidx++] = paintColor.alphaF();
+
+		//if((*ti).V2().Glow().redF() > 0)
+			//qDebug() << "red glow" << (*ti).V2().Glow().redF() << "at" << (*ti).V2().x << (*ti).V2().y << (*ti).V2().z;
+		glowBuf[gidx++] = (*ti).V2().Glow().redF();
+		glowBuf[gidx++] = (*ti).V2().Glow().greenF();
+		glowBuf[gidx++] = (*ti).V2().Glow().blueF();
+		glowBuf[gidx++] = (*ti).SelfIllumination();
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 6);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), positionShine, usage);
+	GLf.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for normals and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, nidx*sizeof(GLfloat), normalReflect, usage);
+	GLf.glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for texture coords, shininess and topFace and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(2));
+	GLf.glBufferData(GL_ARRAY_BUFFER, tidx*sizeof(GLfloat), texCoordIndex, usage);
+	GLf.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for effect texture coords and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(3));
+	GLf.glBufferData(GL_ARRAY_BUFFER, eidx*sizeof(GLfloat), texEffectAppl, usage);
+	GLf.glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for paint and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(4));
+	GLf.glBufferData(GL_ARRAY_BUFFER, aidx*sizeof(GLfloat), paintBuf, usage);
+	GLf.glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for glow and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(5));
+	GLf.glBufferData(GL_ARRAY_BUFFER, gidx*sizeof(GLfloat), glowBuf, usage);
+	GLf.glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] positionShine;
+	delete [] normalReflect;
+	delete [] texCoordIndex;
+	delete [] texEffectAppl;
+	delete [] paintBuf;
+	delete [] glowBuf;
+}
+
+void AuGLVAO::CreateForBody(AuOpenGLFunctions& GLf, const QList<AuTriBody>& tris, GLenum usage)
+{
+	//qDebug() << "AuGLVAO::CreateForBody tris" << tris.count();
+	if(tris.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of triangles in the vertex array object.
+	int vertices = tris.count()*3;
+
+	// Copy surface triangles into gl array buffers.
+	// These array buffers correspond literally to the three 'in vec3' variables 'normal', 'position' and 'texCoordShine' in
+	// the vertex shader. You can cram up to 4 floats in each array by using vec4's as the in variables.
+	GLfloat* position = new GLfloat[vertices*3];
+	GLfloat* normal = new GLfloat[vertices*3];
+	GLfloat* texCoordShineTopface = new GLfloat[vertices*4];
+	GLfloat* boneIndex = new GLfloat[vertices*4];
+	GLfloat* boneWeight = new GLfloat[vertices*4];
+
+	unsigned int pidx = 0;
+	unsigned int nidx = 0;
+	unsigned int tidx = 0;
+	unsigned int bi = 0;
+	unsigned int bw = 0;
+	for(QList<AuTriBody>::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+	{
+		// Vertex 0
+		position[pidx++] = (float)(*ti).m_V0.x;
+		position[pidx++] = (float)(*ti).m_V0.y;
+		position[pidx++] = (float)(*ti).m_V0.z;
+
+		normal[nidx++] = (float)(*ti).m_V0.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V0.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V0.m_N.z;
+
+		texCoordShineTopface[tidx++] = (*ti).m_V0.m_Tx;
+		texCoordShineTopface[tidx++] = (*ti).m_V0.m_Ty;
+		texCoordShineTopface[tidx++] = (*ti).m_V0.m_Shine;
+		texCoordShineTopface[tidx++] = (*ti).m_V0.m_TopFace ? 1.f : 0.f;
+
+		boneIndex[bi++] = (float)(*ti).m_V0.m_BoneIndex[0];
+		boneIndex[bi++] = (float)(*ti).m_V0.m_BoneIndex[1];
+		boneIndex[bi++] = (float)(*ti).m_V0.m_BoneIndex[2];
+		boneIndex[bi++] = (float)(*ti).m_V0.m_BoneIndex[3];
+
+		boneWeight[bw++] = (*ti).m_V0.m_BoneWeight[0];
+		boneWeight[bw++] = (*ti).m_V0.m_BoneWeight[1];
+		boneWeight[bw++] = (*ti).m_V0.m_BoneWeight[2];
+		boneWeight[bw++] = (*ti).m_V0.m_BoneWeight[3];
+
+		// Vertex 1
+		position[pidx++] = (float)(*ti).m_V1.x;
+		position[pidx++] = (float)(*ti).m_V1.y;
+		position[pidx++] = (float)(*ti).m_V1.z;
+
+		normal[nidx++] = (float)(*ti).m_V1.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V1.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V1.m_N.z;
+
+		texCoordShineTopface[tidx++] = (*ti).m_V1.m_Tx;
+		texCoordShineTopface[tidx++] = (*ti).m_V1.m_Ty;
+		texCoordShineTopface[tidx++] = (*ti).m_V1.m_Shine;
+		texCoordShineTopface[tidx++] = (*ti).m_V1.m_TopFace ? 1.f : 0.f;
+
+		boneIndex[bi++] = (float)(*ti).m_V1.m_BoneIndex[0];
+		boneIndex[bi++] = (float)(*ti).m_V1.m_BoneIndex[1];
+		boneIndex[bi++] = (float)(*ti).m_V1.m_BoneIndex[2];
+		boneIndex[bi++] = (float)(*ti).m_V1.m_BoneIndex[3];
+
+		boneWeight[bw++] = (*ti).m_V1.m_BoneWeight[0];
+		boneWeight[bw++] = (*ti).m_V1.m_BoneWeight[1];
+		boneWeight[bw++] = (*ti).m_V1.m_BoneWeight[2];
+		boneWeight[bw++] = (*ti).m_V1.m_BoneWeight[3];
+
+		// Vertex 2
+		position[pidx++] = (float)(*ti).m_V2.x;
+		position[pidx++] = (float)(*ti).m_V2.y;
+		position[pidx++] = (float)(*ti).m_V2.z;
+
+		normal[nidx++] = (float)(*ti).m_V2.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V2.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V2.m_N.z;
+
+		texCoordShineTopface[tidx++] = (*ti).m_V2.m_Tx;
+		texCoordShineTopface[tidx++] = (*ti).m_V2.m_Ty;
+		texCoordShineTopface[tidx++] = (*ti).m_V2.m_Shine;
+		texCoordShineTopface[tidx++] = (*ti).m_V2.m_TopFace ? 1.f : 0.f;
+
+		boneIndex[bi++] = (float)(*ti).m_V2.m_BoneIndex[0];
+		boneIndex[bi++] = (float)(*ti).m_V2.m_BoneIndex[1];
+		boneIndex[bi++] = (float)(*ti).m_V2.m_BoneIndex[2];
+		boneIndex[bi++] = (float)(*ti).m_V2.m_BoneIndex[3];
+
+		boneWeight[bw++] = (*ti).m_V2.m_BoneWeight[0];
+		boneWeight[bw++] = (*ti).m_V2.m_BoneWeight[1];
+		boneWeight[bw++] = (*ti).m_V2.m_BoneWeight[2];
+		boneWeight[bw++] = (*ti).m_V2.m_BoneWeight[3];
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 5);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for normals and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, nidx*sizeof(GLfloat), normal, usage);
+	GLf.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for texture coords, shininess and topFace and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(2));
+	GLf.glBufferData(GL_ARRAY_BUFFER, tidx*sizeof(GLfloat), texCoordShineTopface, usage);
+	GLf.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for bone indexes and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(3));
+	GLf.glBufferData(GL_ARRAY_BUFFER, bi*sizeof(GLfloat), boneIndex, usage);
+	GLf.glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for bone weights and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(4));
+	GLf.glBufferData(GL_ARRAY_BUFFER, bw*sizeof(GLfloat), boneWeight, usage);
+	GLf.glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] position;
+	delete [] normal;
+	delete [] texCoordShineTopface;
+	delete [] boneIndex;
+	delete [] boneWeight;
+}
+
+void AuGLVAO::CreateForModelTexFog(AuOpenGLFunctions& GLf, const QList<AuTriTexNS>& tris, GLenum usage)
+{
+	if(tris.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of triangles in the vertex array object.
+	int vertices = tris.count()*3;
+
+	// Copy surface triangles into gl array buffers.
+	// These array buffers correspond literally to the three 'in vec3' variables 'normal', 'position' and 'texCoordShine' in
+	// the vertex shader. You can cram up to 4 floats in each array by using vec4's as the in variables.
+	GLfloat* normal = new GLfloat[vertices*3];
+	GLfloat* position = new GLfloat[vertices*3];
+	GLfloat* texCoordShine = new GLfloat[vertices*3];
+
+	unsigned int nidx = 0;
+	unsigned int pidx = 0;
+	unsigned int tidx = 0;
+	for(QList<AuTriTexNS>::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+	{
+		// Vertex 0
+		normal[nidx++] = (float)(*ti).m_V0.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V0.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V0.m_N.z;
+
+		position[pidx++] = (float)(*ti).m_V0.x;
+		position[pidx++] = (float)(*ti).m_V0.y;
+		position[pidx++] = (float)(*ti).m_V0.z;
+
+		texCoordShine[tidx++] = (float)(*ti).m_V0.m_Tx;
+		texCoordShine[tidx++] = (float)(*ti).m_V0.m_Ty;
+		texCoordShine[tidx++] = (float)(*ti).m_V0.m_Shine;
+		//texCoordShine[tidx++] = (float)(*ti).m_Texture;
+
+		// Vertex 1
+		normal[nidx++] = (float)(*ti).m_V1.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V1.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V1.m_N.z;
+
+		position[pidx++] = (float)(*ti).m_V1.x;
+		position[pidx++] = (float)(*ti).m_V1.y;
+		position[pidx++] = (float)(*ti).m_V1.z;
+
+		texCoordShine[tidx++] = (float)(*ti).m_V1.m_Tx;
+		texCoordShine[tidx++] = (float)(*ti).m_V1.m_Ty;
+		texCoordShine[tidx++] = (float)(*ti).m_V1.m_Shine;
+		//texCoordShine[tidx++] = (float)(*ti).m_Texture;
+
+		// Vertex 2
+		normal[nidx++] = (float)(*ti).m_V2.m_N.x;
+		normal[nidx++] = (float)(*ti).m_V2.m_N.y;
+		normal[nidx++] = (float)(*ti).m_V2.m_N.z;
+
+		position[pidx++] = (float)(*ti).m_V2.x;
+		position[pidx++] = (float)(*ti).m_V2.y;
+		position[pidx++] = (float)(*ti).m_V2.z;
+
+		texCoordShine[tidx++] = (float)(*ti).m_V2.m_Tx;
+		texCoordShine[tidx++] = (float)(*ti).m_V2.m_Ty;
+		texCoordShine[tidx++] = (float)(*ti).m_V2.m_Shine;
+		//texCoordShine[tidx++] = (float)(*ti).m_Texture;
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 3);
+
+	SelectGL();
+
+	// bind buffer for normals and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, nidx*sizeof(GLfloat), normal, usage);
+	GLf.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for texture coords and shininess and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(2));
+	GLf.glBufferData(GL_ARRAY_BUFFER, tidx*sizeof(GLfloat), texCoordShine, usage);
+	GLf.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] normal;
+	delete [] position;
+	delete [] texCoordShine;
+}
+
+void AuGLVAO::CreateForModel(AuOpenGLFunctions& GLf, const QList<AuTriTexNS>& tris, GLenum usage)
+{
+	if(tris.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of triangles in the vertex array object.
+	int vertices = tris.count()*3;
+
+	// Copy surface triangles into gl array buffers.
+	// These array buffers correspond literally to the 'in vec4 normalShine' and 'in vec3 position' variables in
+	// the vertex shader. You can cram up to 4 floats in each array by using vec4's as the in variables.
+	GLfloat* normalShine = new GLfloat[vertices*4];
+	GLfloat* position = new GLfloat[vertices*3];
+
+	unsigned int nidx = 0;
+	unsigned int pidx = 0;
+	for(QList<AuTriTexNS>::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+	{
+		// Vertex 0
+		normalShine[nidx++] = (float)(*ti).m_V0.m_N.x;
+		normalShine[nidx++] = (float)(*ti).m_V0.m_N.y;
+		normalShine[nidx++] = (float)(*ti).m_V0.m_N.z;
+		normalShine[nidx++] = (float)(*ti).m_V0.m_Shine;
+
+		position[pidx++] = (float)(*ti).m_V0.x;
+		position[pidx++] = (float)(*ti).m_V0.y;
+		position[pidx++] = (float)(*ti).m_V0.z;
+
+		// Vertex 1
+		normalShine[nidx++] = (float)(*ti).m_V1.m_N.x;
+		normalShine[nidx++] = (float)(*ti).m_V1.m_N.y;
+		normalShine[nidx++] = (float)(*ti).m_V1.m_N.z;
+		normalShine[nidx++] = (float)(*ti).m_V1.m_Shine;
+
+		position[pidx++] = (float)(*ti).m_V1.x;
+		position[pidx++] = (float)(*ti).m_V1.y;
+		position[pidx++] = (float)(*ti).m_V1.z;
+
+		// Vertex 2
+		normalShine[nidx++] = (float)(*ti).m_V2.m_N.x;
+		normalShine[nidx++] = (float)(*ti).m_V2.m_N.y;
+		normalShine[nidx++] = (float)(*ti).m_V2.m_N.z;
+		normalShine[nidx++] = (float)(*ti).m_V2.m_Shine;
+
+		position[pidx++] = (float)(*ti).m_V2.x;
+		position[pidx++] = (float)(*ti).m_V2.y;
+		position[pidx++] = (float)(*ti).m_V2.z;
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 2);
+
+	SelectGL();
+
+	// bind buffer for normals and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, nidx*sizeof(GLfloat), normalShine, usage);
+	GLf.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] normalShine;
+	delete [] position;
+}
+
+void AuGLVAO::CreateForTexture(AuOpenGLFunctions& GLf, const QList<AuTriTex>& tris, GLenum usage)
+{
+	if(tris.isEmpty())
+		return;
+
+	if(VAO())
+		return;
+
+	m_GLf = &GLf;
+
+	// Store count of triangles in the vertex array object.
+	int vertices = tris.count()*3;
+
+	// Copy surface triangles into gl array buffers.
+	// These array buffers correspond literally to the 'in vec2 texCoord' and 'in vec3 position' variables in
+	// the vertex shader. You can cram up to 4 floats in each array by using vec4's as the in variables.
+	GLfloat* texCoord = new GLfloat[vertices*2];
+	GLfloat* position = new GLfloat[vertices*3];
+
+	unsigned int tidx = 0;
+	unsigned int pidx = 0;
+	for(QList<AuTriTex>::const_iterator ti = tris.constBegin(); ti != tris.constEnd(); ti++)
+	{
+		// Vertex 0
+		texCoord[tidx++] = (float)(*ti).m_V0.m_Tx;
+		texCoord[tidx++] = (float)(*ti).m_V0.m_Ty;
+
+		position[pidx++] = (float)(*ti).m_V0.x;
+		position[pidx++] = (float)(*ti).m_V0.y;
+		position[pidx++] = (float)(*ti).m_V0.z;
+
+		// Vertex 1
+		texCoord[tidx++] = (float)(*ti).m_V1.m_Tx;
+		texCoord[tidx++] = (float)(*ti).m_V1.m_Ty;
+
+		position[pidx++] = (float)(*ti).m_V1.x;
+		position[pidx++] = (float)(*ti).m_V1.y;
+		position[pidx++] = (float)(*ti).m_V1.z;
+
+		// Vertex 2
+		texCoord[tidx++] = (float)(*ti).m_V2.m_Tx;
+		texCoord[tidx++] = (float)(*ti).m_V2.m_Ty;
+
+		position[pidx++] = (float)(*ti).m_V2.x;
+		position[pidx++] = (float)(*ti).m_V2.y;
+		position[pidx++] = (float)(*ti).m_V2.z;
+	}
+
+	// Generate vertex array object with a buffer for each array.
+	CreateGL(GLf, vertices, 2);
+
+	SelectGL();
+
+	// bind buffer for positions and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(1));
+	GLf.glBufferData(GL_ARRAY_BUFFER, pidx*sizeof(GLfloat), position, usage);
+	GLf.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	// bind buffer for tex coords and copy data into buffer.
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, Buffer(0));
+	GLf.glBufferData(GL_ARRAY_BUFFER, tidx*sizeof(GLfloat), texCoord, usage);
+	GLf.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, 0);		// Describe the data in the buffer.
+
+	GLf.glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+	DeselectGL();
+
+	// OpenGL has the data now. I can discard my local buffers.
+	delete [] texCoord;
+	delete [] position;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuScVAO::Create(AuOpenGLFunctions& GLf, const AuScTriRenderList& tris, GLenum usage)
+{
+	if(tris.isEmpty())
+		return;
+	if(!m_VAOs.empty())
+		return;
+	for(quint8 effect=EFF_None; effect < EFF_Count; effect++)
+	{
+		AuGLVAO vao;
+		vao.CreateForSc(GLf, tris, usage, effect);
+		if(vao.VAO())
+			m_VAOs.insert(effect, vao);
+	}
+}
+
+void AuScVAO::DeleteGL()
+{
+	for(QHash<quint8, AuGLVAO>::iterator vi = m_VAOs.begin(); vi != m_VAOs.end(); vi++)
+		(*vi).DeleteGL();
+	m_VAOs.clear();
+}
+
+void AuGLSLScBase::UseLooks() const
+{
+	if(!m_Program || !s_LookUnitOk)
+		return;
+	if(m_LookProgram != m_Program)
+	{
+		m_patLooks = m_GLf->glGetUniformLocation(m_Program, "patLooks");
+		m_LookProgram = m_Program;
+		if(m_patLooks >= 0)
+			m_GLf->glUniform1i(m_patLooks, LookUnit);
+	}
+	if(m_patLooks < 0)
+		return;
+
+	int at = -1;
+	for(int k = 0; k < s_LookTextures.size() && at < 0; k++)
+		if(s_LookTextures[k].gl == m_GLf)
+			at = k;
+	if(at < 0)
+	{
+		LookTexture fresh;
+		fresh.gl = m_GLf;
+		fresh.tex = 0;
+		fresh.rows = 0;
+		fresh.sent = 0;
+		s_LookTextures.append(fresh);
+		at = s_LookTextures.size() - 1;
+	}
+	LookTexture& t = s_LookTextures[at];
+	int count = AuScFace::LookRowCount();
+	if(t.tex && t.sent >= count)
+		return;
+
+	GLint oldUnit = GL_TEXTURE0;
+	m_GLf->glGetIntegerv(GL_ACTIVE_TEXTURE, &oldUnit);
+	m_GLf->glActiveTexture(GL_TEXTURE0 + LookUnit);
+	int rows = 16;
+	while(rows*LookAcross <= count)
+		rows *= 2;
+	if(!t.tex || rows > t.rows)
+	{
+		if(!t.tex)
+			m_GLf->glGenTextures(1, &t.tex);
+		m_GLf->glBindTexture(GL_TEXTURE_2D, t.tex);
+		m_GLf->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		m_GLf->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		m_GLf->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		m_GLf->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		m_GLf->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		m_GLf->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, LookAcross*LookTexels, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+		t.rows = rows;
+		t.sent = 0;
+	}
+	else
+		m_GLf->glBindTexture(GL_TEXTURE_2D, t.tex);
+	GLint oldAlign = 4;
+	m_GLf->glGetIntegerv(GL_UNPACK_ALIGNMENT, &oldAlign);
+	m_GLf->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	int id = t.sent + 1;
+	while(id <= count)
+	{
+		int row = id / LookAcross;
+		int last = MIN(count, (row + 1)*LookAcross - 1);
+		QByteArray bytes = AuScFace::LookRows(id, last);
+		if(bytes.size() == (last - id + 1)*LookTexels*4)
+			m_GLf->glTexSubImage2D(GL_TEXTURE_2D, 0, (id % LookAcross)*LookTexels, row, (last - id + 1)*LookTexels, 1, GL_RGBA,
+					GL_UNSIGNED_BYTE, bytes.constData());
+		id = last + 1;
+	}
+	m_GLf->glPixelStorei(GL_UNPACK_ALIGNMENT, oldAlign);
+	t.sent = count;
+	m_GLf->glActiveTexture(oldUnit);
+}
+
+void AuScVAO::DrawSc(const AuGLSLScBase& shader, const GLuint effectTex[EFF_Count], int hullEffAppl)
+{
+	shader.UseLooks();
+	for(QHash<quint8, AuGLVAO>::iterator vi = m_VAOs.begin(); vi != m_VAOs.end(); vi++)
+	{
+		// When the effect is none, no effect texture is needed by the shader.
+		if(effectTex[vi.key()])
+		{
+			if(vi.key() == EFF_Hull)
+				shader.SetEffectTexture(effectTex[vi.key()], hullEffAppl);	// Hull effect varies between lit/glow.
+			else
+				shader.SetEffectTexture(effectTex[vi.key()], 2);			// All other surface effects glow.
+		}
+		(*vi).SelectGL();
+		(*vi).DrawGL();
+		(*vi).DeselectGL();
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+AuGLSL::AuGLSL()
+{
+	m_GLf = 0;
+	m_MaxLights = 0;
+	m_VariantSerial = 0;
+	m_ShadowBodyCount = 0;
+	m_ShadowBodySerial = 1;
+	m_SunShadowFramebuffer = 0;
+	m_SunShadowTexture = 0;
+	m_SunTerrainFramebuffer = 0;
+	m_SunTerrainTexture = 0;
+	m_SunShadowSize = 0;
+	m_SunShadowFailed = false;
+	m_SunShadowMapOn = false;
+	m_SunShadowMapSerial = 1;
+	m_SunShadowCascades.m_Count = 0;
+	m_SunShadowCascades2.m_Count = 0;
+	m_SunShadowLayers = 0;
+	m_LightShadowFramebuffer = 0;
+	m_LightShadowTexture = 0;
+	m_LightShadowSize = 0;
+	m_LightShadowLayers = 0;
+	m_LightShadowFailed = false;
+	m_LightShadowMaps.m_Count = 0;
+	m_LightShadowMaps.m_Size = 0;
+	m_LightShadowSerial = 1;
+	CreatePrograms();
+}
+
+void AuGLSL::CreatePrograms()
+{
+	m_Animal = new AuGLSLAnimal;
+	m_AnimalFog = new AuGLSLAnimalFog;
+	m_AnimalGlobe = new AuGLSLAnimalGlobe;
+	m_AnimalGlobeFog = new AuGLSLAnimalGlobeFog;
+	m_AnimalRingworld = new AuGLSLAnimalRingworld;
+	m_AnimalRingworldFog = new AuGLSLAnimalRingworldFog;
+	m_AnimalClothing = new AuGLSLAnimalClothing;
+	m_AnimalClothingFog = new AuGLSLAnimalClothingFog;
+	m_AnimalClothingGlobe = new AuGLSLAnimalClothingGlobe;
+	m_AnimalClothingGlobeFog = new AuGLSLAnimalClothingGlobeFog;
+	m_AnimalClothingRingworld = new AuGLSLAnimalClothingRingworld;
+	m_AnimalClothingRingworldFog = new AuGLSLAnimalClothingRingworldFog;
+	m_AnimalHair = new AuGLSLAnimalHair;
+	m_AnimalHairFog = new AuGLSLAnimalHairFog;
+	m_AnimalHairGlobe = new AuGLSLAnimalHairGlobe;
+	m_AnimalHairGlobeFog = new AuGLSLAnimalHairGlobeFog;
+	m_AnimalHairRingworld = new AuGLSLAnimalHairRingworld;
+	m_AnimalHairRingworldFog = new AuGLSLAnimalHairRingworldFog;
+	m_AquaticFlora = new AuGLSLAquaticFlora;
+	m_AquaticFloraRingworld = new AuGLSLAquaticFloraRingworld;
+	m_Atmosphere = new AuGLSLAtmosphere;
+	m_Aurora = new AuGLSLAurora;
+	m_AtmosphereRingworld = new AuGLSLAtmosphereRingworld;
+	m_BlackHole = new AuGLSLBlackHole;
+	m_BlackHoleSphere = new AuGLSLBlackHoleSphere;
+	m_Body = new AuGLSLBody;
+	m_BodyFog = new AuGLSLBodyFog;
+	m_BodyFogGlobe = new AuGLSLBodyFogGlobe;
+	m_BodyGlobe = new AuGLSLBodyGlobe;
+	m_BodyFogRingworld = new AuGLSLBodyFogRingworld;
+	m_BodyRingworld = new AuGLSLBodyRingworld;
+	m_Cloud = new AuGLSLCloud;
+	m_CloudRingworld = new AuGLSLCloudRingworld;
+	m_Color = new AuGLSLColor;
+	m_FarGlobe = new AuGLSLFarGlobe;
+	m_FarGlobeLit = new AuGLSLFarGlobeLit;
+	m_FarGlobeLitClouds = new AuGLSLFarGlobeLitClouds;
+	m_FarGlobeLitLava = new AuGLSLFarGlobeLitLava;
+	m_FarGlobeLitLavaClouds = new AuGLSLFarGlobeLitLavaClouds;
+	m_FarRingworldLit = new AuGLSLFarRingworldLit;
+	m_FarRingworldLitClouds = new AuGLSLFarRingworldLitClouds;
+	m_FarStar = new AuGLSLFarStar;
+	m_Flag = new AuGLSLFlag;
+	m_Flora = new AuGLSLFlora;
+	m_FloraShade = new AuGLSLFlora(true);
+	m_FloraRingworld = new AuGLSLFloraRingworld;
+	m_GalaxyCloud = new AuGLSLGalaxyCloud;
+	m_GalaxyStar = new AuGLSLGalaxyStar;
+	m_GasGiant = new AuGLSLGasGiant;
+	m_GasGiantLayer = new AuGLSLGasGiantLayer;
+	m_Globe = new AuGLSLGlobe;
+	m_GlobeFlora = new AuGLSLGlobeFlora;
+	m_GlobeLit = new AuGLSLGlobeLit;
+	m_GlobeLitFlora = new AuGLSLGlobeLitFlora;
+	m_Lava = new AuGLSLLava;
+	m_LavaNoBump = new AuGLSLLavaNoBump;
+	m_Line = new AuGLSLLine;
+	m_LineFog = new AuGLSLLineFog;
+	m_Model = new AuGLSLModel;
+	m_ModelTex = new AuGLSLModelTex;
+	m_ModelTexColor = new AuGLSLModelTexColor;
+	m_ModelTexFog = new AuGLSLModelTexFog;
+	m_ModelTexFogGlobe = new AuGLSLModelTexFogGlobe;
+	m_ModelTexFogRingworld = new AuGLSLModelTexFogRingworld;
+	m_NearGlobe = new AuGLSLNearGlobe;
+	m_NearGlobeFog = new AuGLSLNearGlobeFog;
+	m_NearGlobeLava = new AuGLSLNearGlobeLava;
+	m_NearGlobeLavaFog = new AuGLSLNearGlobeLavaFog;
+	m_NearRingworld = new AuGLSLNearRingworld;
+	m_NearRingworldFog = new AuGLSLNearRingworldFog;
+	m_NearRingworldGlow = new AuGLSLNearRingworldGlow;
+	m_NearRingworldGlowFog = new AuGLSLNearRingworldGlowFog;
+	m_NearStar = new AuGLSLNearStar;
+	m_Nebula = new AuGLSLNebula;
+	m_PhotonSphere = new AuGLSLPhotonSphere;
+	m_Rain = new AuGLSLRain;
+	m_RainRingworld = new AuGLSLRainRingworld;
+	m_RingworldFlag = new AuGLSLRingworldFlag;
+	m_RingworldFlora = new AuGLSLRingworldFlora;
+	m_RingworldHull = new AuGLSLRingworldHull;
+	m_RingworldHullFog = new AuGLSLRingworldHullFog;
+	m_RingworldLitFlora = new AuGLSLRingworldLitFlora;
+	m_RingworldStatue = new AuGLSLRingworldStatue;
+	m_RingworldTerrainLitFlora = new AuGLSLRingworldTerrainLitFlora;
+	m_RingworldTerrainStatue = new AuGLSLRingworldTerrainStatue;
+	m_Rock = new AuGLSLRock;
+	m_RockRingworld = new AuGLSLRockRingworld;
+	m_Sc = new AuGLSLSc;
+	m_ScFog = new AuGLSLScFog;
+	m_ScGlobe = new AuGLSLScGlobe;
+	m_ScGlobeFog = new AuGLSLScGlobeFog;
+	m_ScRingworld = new AuGLSLScRingworld;
+	m_ScRingworldFog = new AuGLSLScRingworldFog;
+	m_ScDepth = new AuGLSLScDepth;
+	m_AnimalDepth = new AuGLSLAnimalDepth;
+	m_BodyDepth = new AuGLSLBodyDepth;
+	m_ModelDepth = new AuGLSLModelDepth;
+	m_GlobeDepth = new AuGLSLGlobeDepth;
+	m_FloraDepth = new AuGLSLFloraDepth;
+	m_ScDepthAlpha = new AuGLSLScDepthAlpha;
+	m_ShadowSquare = new AuGLSLShadowSquare;
+	m_Shield = new AuGLSLShield;
+	m_ShieldHits = new AuGLSLShieldHits;
+	m_SkyBox = new AuGLSLSkyBox;
+	m_Snow = new AuGLSLSnow;
+	m_SnowRingworld = new AuGLSLSnowRingworld;
+	m_Splat = new AuGLSLSplat;
+	m_SpriteActualSize = new AuGLSLSpriteActualSize;
+	m_SpriteSize = new AuGLSLSpriteSize;
+	m_SpriteSizeColor = new AuGLSLSpriteSizeColor;
+	m_TerrainLit = new AuGLSLTerrainLit;
+	m_TerrainLitFlora = new AuGLSLTerrainLitFlora;
+	m_TexBar = new AuGLSLTexBar;
+	m_TexOffset = new AuGLSLTexOffset;
+	m_Texture = new AuGLSLTexture;
+	m_WarpTunnel = new AuGLSLWarpTunnel;
+	m_Water = new AuGLSLWater;
+	m_WaterNoBump = new AuGLSLWaterNoBump;
+	m_WaterNoBumpNoHole = new AuGLSLWaterNoBumpNoHole;
+	m_WaterNoHole = new AuGLSLWaterNoHole;
+	m_WaterRingworld = new AuGLSLWaterRingworld;
+	m_WaterRingworldNoBump = new AuGLSLWaterRingworldNoBump;
+	m_WaterRingworldNoBumpNoHole = new AuGLSLWaterRingworldNoBumpNoHole;
+	m_WaterRingworldNoHole = new AuGLSLWaterRingworldNoHole;
+}
+
+AuGLSL::~AuGLSL()
+{
+	DestroyPrograms(false);
+}
+
+void AuGLSL::DestroyPrograms(bool deleteGLPrograms)
+{
+	if(deleteGLPrograms)
+	{
+		m_Animal->DeleteProgram();
+		m_AnimalFog->DeleteProgram();
+		m_AnimalGlobe->DeleteProgram();
+		m_AnimalGlobeFog->DeleteProgram();
+		m_AnimalRingworld->DeleteProgram();
+		m_AnimalRingworldFog->DeleteProgram();
+		m_AnimalClothing->DeleteProgram();
+		m_AnimalClothingFog->DeleteProgram();
+		m_AnimalClothingGlobe->DeleteProgram();
+		m_AnimalClothingGlobeFog->DeleteProgram();
+		m_AnimalClothingRingworld->DeleteProgram();
+		m_AnimalClothingRingworldFog->DeleteProgram();
+		m_AnimalHair->DeleteProgram();
+		m_AnimalHairFog->DeleteProgram();
+		m_AnimalHairGlobe->DeleteProgram();
+		m_AnimalHairGlobeFog->DeleteProgram();
+		m_AnimalHairRingworld->DeleteProgram();
+		m_AnimalHairRingworldFog->DeleteProgram();
+		m_AquaticFlora->DeleteProgram();
+		m_AquaticFloraRingworld->DeleteProgram();
+		m_Atmosphere->DeleteProgram();
+		m_Aurora->DeleteProgram();
+		m_AtmosphereRingworld->DeleteProgram();
+		m_BlackHole->DeleteProgram();
+		m_BlackHoleSphere->DeleteProgram();
+		m_Body->DeleteProgram();
+		m_BodyFog->DeleteProgram();
+		m_BodyFogGlobe->DeleteProgram();
+		m_BodyGlobe->DeleteProgram();
+		m_BodyFogRingworld->DeleteProgram();
+		m_BodyRingworld->DeleteProgram();
+		m_Cloud->DeleteProgram();
+		m_CloudRingworld->DeleteProgram();
+		m_Color->DeleteProgram();
+		m_FarGlobe->DeleteProgram();
+		m_FarGlobeLit->DeleteProgram();
+		m_FarGlobeLitClouds->DeleteProgram();
+		m_FarGlobeLitLava->DeleteProgram();
+		m_FarGlobeLitLavaClouds->DeleteProgram();
+		m_FarRingworldLit->DeleteProgram();
+		m_FarRingworldLitClouds->DeleteProgram();
+		m_FarStar->DeleteProgram();
+		m_Flag->DeleteProgram();
+		m_Flora->DeleteProgram();
+		m_FloraShade->DeleteProgram();
+		m_FloraRingworld->DeleteProgram();
+		m_GalaxyCloud->DeleteProgram();
+		m_GalaxyStar->DeleteProgram();
+		m_GasGiant->DeleteProgram();
+		m_GasGiantLayer->DeleteProgram();
+		m_Globe->DeleteProgram();
+		m_GlobeFlora->DeleteProgram();
+		m_GlobeLit->DeleteProgram();
+		m_GlobeLitFlora->DeleteProgram();
+		m_Lava->DeleteProgram();
+		m_LavaNoBump->DeleteProgram();
+		m_Line->DeleteProgram();
+		m_LineFog->DeleteProgram();
+		m_Model->DeleteProgram();
+		m_ModelTex->DeleteProgram();
+		m_ModelTexColor->DeleteProgram();
+		m_ModelTexFog->DeleteProgram();
+		m_ModelTexFogGlobe->DeleteProgram();
+		m_ModelTexFogRingworld->DeleteProgram();
+		m_NearGlobe->DeleteProgram();
+		m_NearGlobeFog->DeleteProgram();
+		m_NearGlobeLava->DeleteProgram();
+		m_NearGlobeLavaFog->DeleteProgram();
+		m_NearRingworld->DeleteProgram();
+		m_NearRingworldFog->DeleteProgram();
+		m_NearRingworldGlow->DeleteProgram();
+		m_NearRingworldGlowFog->DeleteProgram();
+		m_NearStar->DeleteProgram();
+		m_Nebula->DeleteProgram();
+		m_PhotonSphere->DeleteProgram();
+		m_Rain->DeleteProgram();
+		m_RainRingworld->DeleteProgram();
+		m_RingworldFlag->DeleteProgram();
+		m_RingworldFlora->DeleteProgram();
+		m_RingworldHull->DeleteProgram();
+		m_RingworldHullFog->DeleteProgram();
+		m_RingworldLitFlora->DeleteProgram();
+		m_RingworldStatue->DeleteProgram();
+		m_RingworldTerrainLitFlora->DeleteProgram();
+		m_RingworldTerrainStatue->DeleteProgram();
+		m_Rock->DeleteProgram();
+		m_RockRingworld->DeleteProgram();
+		m_Sc->DeleteProgram();
+		m_ScFog->DeleteProgram();
+		m_ScGlobe->DeleteProgram();
+		m_ScGlobeFog->DeleteProgram();
+		m_ScRingworld->DeleteProgram();
+		m_ScRingworldFog->DeleteProgram();
+		m_ScDepth->DeleteProgram();
+		m_AnimalDepth->DeleteProgram();
+		m_BodyDepth->DeleteProgram();
+		m_ModelDepth->DeleteProgram();
+		m_GlobeDepth->DeleteProgram();
+		m_FloraDepth->DeleteProgram();
+		m_ScDepthAlpha->DeleteProgram();
+		m_ShadowSquare->DeleteProgram();
+		m_Shield->DeleteProgram();
+		m_ShieldHits->DeleteProgram();
+		m_SkyBox->DeleteProgram();
+		m_Snow->DeleteProgram();
+		m_SnowRingworld->DeleteProgram();
+		m_Splat->DeleteProgram();
+		m_SpriteActualSize->DeleteProgram();
+		m_SpriteSize->DeleteProgram();
+		m_SpriteSizeColor->DeleteProgram();
+		m_TerrainLit->DeleteProgram();
+		m_TerrainLitFlora->DeleteProgram();
+		m_TexBar->DeleteProgram();
+		m_TexOffset->DeleteProgram();
+		m_Texture->DeleteProgram();
+		m_WarpTunnel->DeleteProgram();
+		m_Water->DeleteProgram();
+		m_WaterNoBump->DeleteProgram();
+		m_WaterNoBumpNoHole->DeleteProgram();
+		m_WaterNoHole->DeleteProgram();
+		m_WaterRingworld->DeleteProgram();
+		m_WaterRingworldNoBump->DeleteProgram();
+		m_WaterRingworldNoBumpNoHole->DeleteProgram();
+		m_WaterRingworldNoHole->DeleteProgram();
+	}
+
+	delete m_Animal;
+	delete m_AnimalFog;
+	delete m_AnimalGlobe;
+	delete m_AnimalGlobeFog;
+	delete m_AnimalRingworld;
+	delete m_AnimalRingworldFog;
+	delete m_AnimalClothing;
+	delete m_AnimalClothingFog;
+	delete m_AnimalClothingGlobe;
+	delete m_AnimalClothingGlobeFog;
+	delete m_AnimalClothingRingworld;
+	delete m_AnimalClothingRingworldFog;
+	delete m_AnimalHair;
+	delete m_AnimalHairFog;
+	delete m_AnimalHairGlobe;
+	delete m_AnimalHairGlobeFog;
+	delete m_AnimalHairRingworld;
+	delete m_AnimalHairRingworldFog;
+	delete m_AquaticFlora;
+	delete m_AquaticFloraRingworld;
+	delete m_Atmosphere;
+	delete m_Aurora;
+	delete m_AtmosphereRingworld;
+	delete m_BlackHole;
+	delete m_BlackHoleSphere;
+	delete m_Body;
+	delete m_BodyFog;
+	delete m_BodyFogGlobe;
+	delete m_BodyGlobe;
+	delete m_BodyFogRingworld;
+	delete m_BodyRingworld;
+	delete m_Cloud;
+	delete m_CloudRingworld;
+	delete m_Color;
+	delete m_FarGlobe;
+	delete m_FarGlobeLit;
+	delete m_FarGlobeLitClouds;
+	delete m_FarGlobeLitLava;
+	delete m_FarGlobeLitLavaClouds;
+	delete m_FarRingworldLit;
+	delete m_FarRingworldLitClouds;
+	delete m_FarStar;
+	delete m_Flag;
+	delete m_Flora;
+	delete m_FloraShade;
+	delete m_FloraRingworld;
+	delete m_GalaxyCloud;
+	delete m_GalaxyStar;
+	delete m_GasGiant;
+	delete m_GasGiantLayer;
+	delete m_Globe;
+	delete m_GlobeFlora;
+	delete m_GlobeLit;
+	delete m_GlobeLitFlora;
+	delete m_Lava;
+	delete m_LavaNoBump;
+	delete m_Line;
+	delete m_LineFog;
+	delete m_Model;
+	delete m_ModelTex;
+	delete m_ModelTexColor;
+	delete m_ModelTexFog;
+	delete m_ModelTexFogGlobe;
+	delete m_ModelTexFogRingworld;
+	delete m_NearGlobe;
+	delete m_NearGlobeFog;
+	delete m_NearGlobeLava;
+	delete m_NearGlobeLavaFog;
+	delete m_NearRingworld;
+	delete m_NearRingworldFog;
+	delete m_NearRingworldGlow;
+	delete m_NearRingworldGlowFog;
+	delete m_NearStar;
+	delete m_Nebula;
+	delete m_PhotonSphere;
+	delete m_Rain;
+	delete m_RainRingworld;
+	delete m_RingworldFlag;
+	delete m_RingworldFlora;
+	delete m_RingworldHull;
+	delete m_RingworldHullFog;
+	delete m_RingworldLitFlora;
+	delete m_RingworldStatue;
+	delete m_RingworldTerrainLitFlora;
+	delete m_RingworldTerrainStatue;
+	delete m_Rock;
+	delete m_RockRingworld;
+	delete m_Sc;
+	delete m_ScFog;
+	delete m_ScGlobe;
+	delete m_ScGlobeFog;
+	delete m_ScRingworld;
+	delete m_ScRingworldFog;
+	delete m_ScDepth;
+	delete m_AnimalDepth;
+	delete m_BodyDepth;
+	delete m_ModelDepth;
+	delete m_GlobeDepth;
+	delete m_FloraDepth;
+	delete m_ScDepthAlpha;
+	delete m_ShadowSquare;
+	delete m_Shield;
+	delete m_ShieldHits;
+	delete m_SkyBox;
+	delete m_Snow;
+	delete m_SnowRingworld;
+	delete m_Splat;
+	delete m_SpriteActualSize;
+	delete m_SpriteSize;
+	delete m_SpriteSizeColor;
+	delete m_TerrainLit;
+	delete m_TerrainLitFlora;
+	delete m_TexBar;
+	delete m_TexOffset;
+	delete m_Texture;
+	delete m_WarpTunnel;
+	delete m_Water;
+	delete m_WaterNoBump;
+	delete m_WaterNoBumpNoHole;
+	delete m_WaterNoHole;
+	delete m_WaterRingworld;
+	delete m_WaterRingworldNoBump;
+	delete m_WaterRingworldNoBumpNoHole;
+	delete m_WaterRingworldNoHole;
+}
+
+void AuGLSL::SetShadowBodies(int count, const float* centersAndRadii)
+{
+	if(count < 0 || !centersAndRadii)
+		count = 0;
+	if(count > MAX_SHADOW_BODIES)
+		count = MAX_SHADOW_BODIES;
+	if(count == 0 && m_ShadowBodyCount == 0)
+		return;
+	for(int i=0; i<4*count; i++)
+		m_ShadowBodies[i] = centersAndRadii[i];
+	m_ShadowBodyCount = count;
+	m_ShadowBodySerial++;
+}
+
+bool AuGLSL::BeginSunShadowMap(int size, int suns)
+{
+	if(!m_GLf || size < 16)
+		return false;
+	int layers = SUN_SHADOW_CASCADES*MAX(MIN(SUN_SHADOW_SUNS, suns), 1);
+	if(m_SunShadowSize != size || m_SunShadowLayers != layers)
+	{
+		AuSunShadowMapDelete(m_GLf, m_SunShadowFramebuffer, m_SunShadowTexture);
+		AuSunShadowMapDelete(m_GLf, m_SunTerrainFramebuffer, m_SunTerrainTexture);
+		m_SunShadowSize = size;
+		m_SunShadowLayers = layers;
+		m_SunShadowFailed = !AuSunShadowMapCreate(m_GLf, size, m_SunShadowFramebuffer, m_SunShadowTexture, layers);
+		if(!m_SunShadowFailed && size <= 2048)
+			AuSunShadowMapCreate(m_GLf, size, m_SunTerrainFramebuffer, m_SunTerrainTexture, layers);
+		if(m_SunShadowFailed)
+			qWarning() << "error: AuGLSL::BeginSunShadowMap Unable to make a depth framebuffer of size" << size;
+	}
+	if(m_SunShadowFailed || !m_SunShadowFramebuffer)
+		return false;
+	AuSunShadowMapBegin(m_GLf, m_SunShadowFramebuffer, m_SunShadowSize, m_SunShadowSaved);
+	return true;
+}
+
+void AuGLSL::SunShadowMapLayer(int layer)
+{
+	AuSunShadowMapLayer(m_GLf, m_SunShadowTexture, layer);
+}
+
+bool AuGLSL::SunTerrainMapLayer(int layer)
+{
+	if(!m_SunTerrainFramebuffer)
+		return false;
+	m_GLf->glBindFramebuffer(GL_FRAMEBUFFER, m_SunTerrainFramebuffer);
+	AuSunShadowMapLayer(m_GLf, m_SunTerrainTexture, layer);
+	return true;
+}
+
+void AuGLSL::SunShadowMapLayerFromTerrain(int layer)
+{
+	m_GLf->glBindFramebuffer(GL_FRAMEBUFFER, m_SunShadowFramebuffer);
+	m_GLf->glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_SunShadowTexture, 0, layer);
+	m_GLf->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_SunTerrainFramebuffer);
+	m_GLf->glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_SunTerrainTexture, 0, layer);
+	m_GLf->glBlitFramebuffer(0, 0, m_SunShadowSize, m_SunShadowSize, 0, 0, m_SunShadowSize, m_SunShadowSize, GL_DEPTH_BUFFER_BIT,
+			GL_NEAREST);
+	m_GLf->glBindFramebuffer(GL_FRAMEBUFFER, m_SunShadowFramebuffer);
+}
+
+void AuGLSL::EndSunShadowMap(const AuSunShadowCascades& cascades, const AuSunShadowCascades& cascades2)
+{
+	AuSunShadowMapEnd(m_GLf, m_SunShadowSaved, m_SunShadowTexture);
+	m_SunShadowCascades = cascades;
+	m_SunShadowCascades2 = cascades2;
+	if(m_SunShadowLayers < SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS)
+		m_SunShadowCascades2.m_Count = 0;
+	m_SunShadowMapOn = cascades.m_Count > 0;
+	m_SunShadowMapSerial++;
+}
+
+void AuGLSL::ClearSunShadowMap()
+{
+	if(!m_SunShadowMapOn)
+		return;
+	m_SunShadowMapOn = false;
+	m_SunShadowMapSerial++;
+}
+
+bool AuGLSL::BeginLightShadowMaps(int size, int lamps)
+{
+	if(!m_GLf || size < 16 || lamps < 1)
+		return false;
+	int layers = LIGHT_SHADOW_FACES*MIN(lamps, LIGHT_SHADOW_SLOTS);
+	if(m_LightShadowSize != size || m_LightShadowLayers != layers)
+	{
+		AuSunShadowMapDelete(m_GLf, m_LightShadowFramebuffer, m_LightShadowTexture);
+		m_LightShadowSize = size;
+		m_LightShadowLayers = layers;
+		m_LightShadowFailed = !AuSunShadowMapCreate(m_GLf, size, m_LightShadowFramebuffer, m_LightShadowTexture, layers);
+		if(m_LightShadowFailed)
+			qWarning() << "error: AuGLSL::BeginLightShadowMaps Unable to make a depth framebuffer of size" << size;
+	}
+	if(m_LightShadowFailed || !m_LightShadowFramebuffer)
+		return false;
+	AuSunShadowMapBegin(m_GLf, m_LightShadowFramebuffer, m_LightShadowSize, m_LightShadowSaved);
+
+	m_GLf->glDisable(GL_DEPTH_CLAMP);
+	return true;
+}
+
+void AuGLSL::LightShadowMapLayer(int layer)
+{
+	AuSunShadowMapLayer(m_GLf, m_LightShadowTexture, layer);
+}
+
+void AuGLSL::EndLightShadowMaps(const AuLightShadowMaps& maps)
+{
+	AuSunShadowMapEnd(m_GLf, m_LightShadowSaved, m_LightShadowTexture, LIGHT_SHADOW_MAP_UNIT);
+	m_LightShadowMaps = maps;
+	m_LightShadowSerial++;
+}
+
+void AuGLSL::ClearLightShadowMaps()
+{
+	if(m_LightShadowMaps.m_Count < 1)
+		return;
+	m_LightShadowMaps.m_Count = 0;
+	m_LightShadowSerial++;
+}
+
+bool AuGLSL::RebuildIfStale()
+{
+	if(!m_GLf || m_VariantSerial == AuGLSLShader::VariantSerial())
+		return false;
+
+	QGuiApplication::setOverrideCursor(QCursor(Qt::WaitCursor));
+
+	AuOpenGLFunctions* glf = m_GLf;
+	glf->glUseProgram(0);
+	DestroyPrograms(true);
+	CreatePrograms();
+	Initialize(*glf, m_MaxLights);
+
+	QGuiApplication::restoreOverrideCursor();
+	return true;
+}
+
+void AuGLSL::Initialize(AuOpenGLFunctions& GLf, unsigned int maxLights)
+{
+	m_GLf = &GLf;
+	m_MaxLights = maxLights;
+	m_VariantSerial = AuGLSLShader::VariantSerial();
+
+	// Load program source from our compressed hash archive. This is not due to the size of the source code, which is not large. 
+	// The source code is compressed so it is not easily visible in the final executable to the idly curious.
+	Hashpack::ReadFiles(":glsl.har", s_GLSLProgramSrc);
+	if(s_DebugGLSL)
+		qDebug() << "GLSL shader source loaded from hash archive" << s_GLSLProgramSrc.size() << "files";
+	if(s_GLSLProgramSrc.empty())
+		return;
+
+	GLint textureUnits = 0;
+	GLf.glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &textureUnits);
+	AuGLSLShader::SetShadowMapsSupported(textureUnits > SUN_SHADOW_MAP_UNIT);
+	s_LightShadowUnitOk = textureUnits > LIGHT_SHADOW_MAP_UNIT;
+	GLint combinedUnits = 0;
+	GLint vertexUnits = 0;
+	GLf.glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combinedUnits);
+	GLf.glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertexUnits);
+	s_LookUnitOk = combinedUnits > LookUnit && vertexUnits > 0;
+	for(int k = 0; k < s_LookTextures.size(); k++)
+		if(s_LookTextures[k].gl == &GLf)
+		{
+			s_LookTextures[k].tex = 0;
+			s_LookTextures[k].rows = 0;
+			s_LookTextures[k].sent = 0;
+		}
+	if(s_DebugGLSL || textureUnits <= LIGHT_SHADOW_MAP_UNIT)
+		qDebug() << "GLSL fragment texture units" << textureUnits << "sun shadow map needs" << SUN_SHADOW_MAP_UNIT + 1
+				<< "lamp shadow map needs" << LIGHT_SHADOW_MAP_UNIT + 1;
+
+	AuGLSLProgramOpt opt(maxLights, this);
+	m_Animal->Build(GLf, opt);
+	m_AnimalFog->Build(GLf, opt);
+	m_AnimalGlobe->Build(GLf, opt);
+	m_AnimalGlobeFog->Build(GLf, opt);
+	m_AnimalRingworld->Build(GLf, opt);
+	m_AnimalRingworldFog->Build(GLf, opt);
+	m_AnimalClothing->Build(GLf, opt);
+	m_AnimalClothingFog->Build(GLf, opt);
+	m_AnimalClothingGlobe->Build(GLf, opt);
+	m_AnimalClothingGlobeFog->Build(GLf, opt);
+	m_AnimalClothingRingworld->Build(GLf, opt);
+	m_AnimalClothingRingworldFog->Build(GLf, opt);
+	m_AnimalHair->Build(GLf, opt);
+	m_AnimalHairFog->Build(GLf, opt);
+	m_AnimalHairGlobe->Build(GLf, opt);
+	m_AnimalHairGlobeFog->Build(GLf, opt);
+	m_AnimalHairRingworld->Build(GLf, opt);
+	m_AnimalHairRingworldFog->Build(GLf, opt);
+	m_AquaticFlora->Build(GLf, opt);
+	m_AquaticFloraRingworld->Build(GLf, opt);
+	m_Atmosphere->Build(GLf, opt);
+	m_Aurora->Build(GLf, opt);
+	m_AtmosphereRingworld->Build(GLf, opt);
+	m_BlackHole->Build(GLf, opt);
+	m_BlackHoleSphere->Build(GLf, opt);
+	m_Body->Build(GLf, opt);
+	m_BodyFog->Build(GLf, opt);
+	m_BodyFogGlobe->Build(GLf, opt);
+	m_BodyGlobe->Build(GLf, opt);
+	m_BodyFogRingworld->Build(GLf, opt);
+	m_BodyRingworld->Build(GLf, opt);
+	m_Cloud->Build(GLf, opt);
+	m_CloudRingworld->Build(GLf, opt);
+	m_Color->Build(GLf, opt);
+	m_FarGlobe->Build(GLf, opt);
+	m_FarGlobeLit->Build(GLf, opt);
+	m_FarGlobeLitClouds->Build(GLf, opt);
+	m_FarGlobeLitLava->Build(GLf, opt);
+	m_FarGlobeLitLavaClouds->Build(GLf, opt);
+	m_FarRingworldLit->Build(GLf, opt);
+	m_FarRingworldLitClouds->Build(GLf, opt);
+	m_FarStar->Build(GLf, opt);
+	m_Flag->Build(GLf, opt);
+	m_Flora->Build(GLf, opt);
+	m_FloraShade->Build(GLf, opt);
+	m_FloraRingworld->Build(GLf, opt);
+	m_GalaxyCloud->Build(GLf, opt);
+	m_GalaxyStar->Build(GLf, opt);
+	m_GasGiant->Build(GLf, opt);
+	m_GasGiantLayer->Build(GLf, opt);
+	m_Globe->Build(GLf, opt);
+	m_GlobeFlora->Build(GLf, opt);
+	m_GlobeLit->Build(GLf, opt);
+	m_GlobeLitFlora->Build(GLf, opt);
+	m_Lava->Build(GLf, opt);
+	m_LavaNoBump->Build(GLf, opt);
+	m_Line->Build(GLf, opt);
+	m_LineFog->Build(GLf, opt);
+	m_Model->Build(GLf, opt);
+	m_ModelTex->Build(GLf, opt);
+	m_ModelTexColor->Build(GLf, opt);
+	m_ModelTexFog->Build(GLf, opt);
+	m_ModelTexFogGlobe->Build(GLf, opt);
+	m_ModelTexFogRingworld->Build(GLf, opt);
+	m_NearGlobe->Build(GLf, opt);
+	m_NearGlobeFog->Build(GLf, opt);
+	m_NearGlobeLava->Build(GLf, opt);
+	m_NearGlobeLavaFog->Build(GLf, opt);
+	m_NearRingworld->Build(GLf, opt);
+	m_NearRingworldFog->Build(GLf, opt);
+	m_NearRingworldGlow->Build(GLf, opt);
+	m_NearRingworldGlowFog->Build(GLf, opt);
+	m_NearStar->Build(GLf, opt);
+	m_Nebula->Build(GLf, opt);
+	m_PhotonSphere->Build(GLf, opt);
+	m_Rain->Build(GLf, opt);
+	m_RainRingworld->Build(GLf, opt);
+	m_RingworldFlag->Build(GLf, opt);
+	m_RingworldFlora->Build(GLf, opt);
+	m_RingworldHull->Build(GLf, opt);
+	m_RingworldHullFog->Build(GLf, opt);
+	m_RingworldLitFlora->Build(GLf, opt);
+	m_RingworldStatue->Build(GLf, opt);
+	m_RingworldTerrainLitFlora->Build(GLf, opt);
+	m_RingworldTerrainStatue->Build(GLf, opt);
+	m_Rock->Build(GLf, opt);
+	m_RockRingworld->Build(GLf, opt);
+	m_Sc->Build(GLf, opt);
+	m_ScFog->Build(GLf, opt);
+	m_ScGlobe->Build(GLf, opt);
+	m_ScGlobeFog->Build(GLf, opt);
+	m_ScRingworld->Build(GLf, opt);
+	m_ScRingworldFog->Build(GLf, opt);
+	m_ScDepth->Build(GLf, opt);
+	m_AnimalDepth->Build(GLf, opt);
+	m_BodyDepth->Build(GLf, opt);
+	m_ModelDepth->Build(GLf, opt);
+	m_GlobeDepth->Build(GLf, opt);
+	m_FloraDepth->Build(GLf, opt);
+	m_ScDepthAlpha->Build(GLf, opt);
+	m_ShadowSquare->Build(GLf, opt);
+	m_Shield->Build(GLf, opt);
+	m_ShieldHits->Build(GLf, opt);
+	m_SkyBox->Build(GLf, opt);
+	m_Snow->Build(GLf, opt);
+	m_SnowRingworld->Build(GLf, opt);
+	m_Splat->Build(GLf, opt);
+	m_SpriteActualSize->Build(GLf, opt);
+	m_SpriteSize->Build(GLf, opt);
+	m_SpriteSizeColor->Build(GLf, opt);
+	m_TerrainLit->Build(GLf, opt);
+	m_TerrainLitFlora->Build(GLf, opt);
+	m_TexBar->Build(GLf, opt);
+	m_TexOffset->Build(GLf, opt);
+	m_Texture->Build(GLf, opt);
+	m_WarpTunnel->Build(GLf, opt);
+	m_Water->Build(GLf, opt);
+	m_WaterNoBump->Build(GLf, opt);
+	m_WaterNoBumpNoHole->Build(GLf, opt);
+	m_WaterNoHole->Build(GLf, opt);
+	m_WaterRingworld->Build(GLf, opt);
+	m_WaterRingworldNoBump->Build(GLf, opt);
+	m_WaterRingworldNoBumpNoHole->Build(GLf, opt);
+	m_WaterRingworldNoHole->Build(GLf, opt);
+
+	// Deselect shaders from the GL context to restore default OpenGL behavior.
+	DeselectProgram();
+
+	// The .glsl program source code hash table is no longer needed.
+	s_GLSLProgramSrc.clear();
+}
+
+void AuGLSL::InvalidateLights()
+{
+	m_Animal->InvalidateLights();
+	m_AnimalFog->InvalidateLights();
+	m_AnimalGlobe->InvalidateLights();
+	m_AnimalGlobeFog->InvalidateLights();
+	m_AnimalRingworld->InvalidateLights();
+	m_AnimalRingworldFog->InvalidateLights();
+	m_AnimalClothing->InvalidateLights();
+	m_AnimalClothingFog->InvalidateLights();
+	m_AnimalClothingGlobe->InvalidateLights();
+	m_AnimalClothingGlobeFog->InvalidateLights();
+	m_AnimalClothingRingworld->InvalidateLights();
+	m_AnimalClothingRingworldFog->InvalidateLights();
+	m_AnimalHair->InvalidateLights();
+	m_AnimalHairFog->InvalidateLights();
+	m_AnimalHairGlobe->InvalidateLights();
+	m_AnimalHairGlobeFog->InvalidateLights();
+	m_AnimalHairRingworld->InvalidateLights();
+	m_AnimalHairRingworldFog->InvalidateLights();
+	m_AquaticFlora->InvalidateLights();
+	m_AquaticFloraRingworld->InvalidateLights();
+	//m_Atmosphere->InvalidateLights();
+	//m_AtmosphereRingworld->InvalidateLights();
+	//m_BlackHole->InvalidateLights();
+	//m_BlackHoleSphere->InvalidateLights();
+	m_Body->InvalidateLights();
+	m_BodyFog->InvalidateLights();
+	m_BodyFogGlobe->InvalidateLights();
+	m_BodyGlobe->InvalidateLights();
+	m_BodyFogRingworld->InvalidateLights();
+	m_BodyRingworld->InvalidateLights();
+	//m_Cloud->InvalidateLights();
+	//m_CloudRingworld->InvalidateLights();
+	//m_Color->InvalidateLights();
+	//m_FarGlobe->InvalidateLights();
+	//m_FarGlobeLit->InvalidateLights();
+	//m_FarGlobeLitClouds->InvalidateLights();
+	//m_FarGlobeLitLava->InvalidateLights();
+	//m_FarGlobeLitLavaClouds->InvalidateLights();
+	//m_FarRingworldLit->InvalidateLights();
+	//m_FarRingworldLitClouds->InvalidateLights();
+	//m_FarStar->InvalidateLights();
+	m_Flag->InvalidateLights();
+	m_Flora->InvalidateLights();
+	m_FloraShade->InvalidateLights();
+	m_FloraRingworld->InvalidateLights();
+	//m_GalaxyCloud->InvalidateLights();
+	//m_GalaxyStar->InvalidateLights();
+	//m_GasGiant->InvalidateLights();
+	//m_GasGiantLayer->InvalidateLights();
+	//m_Globe->InvalidateLights();
+	//m_GlobeFlora->InvalidateLights();
+	//m_GlobeLit->InvalidateLights();
+	//m_GlobeLitFlora->InvalidateLights();
+	//m_Lava->InvalidateLights();
+	//m_LavaNoBump->InvalidateLights();
+	//m_Line->InvalidateLights();
+	//m_LineFog->InvalidateLights();
+	m_Model->InvalidateLights();
+	m_ModelTex->InvalidateLights();
+	m_ModelTexColor->InvalidateLights();
+	m_ModelTexFog->InvalidateLights();
+	m_ModelTexFogGlobe->InvalidateLights();
+	m_ModelTexFogRingworld->InvalidateLights();
+	//m_NearGlobe->InvalidateLights();
+	//m_NearGlobeFog->InvalidateLights();
+	//m_NearGlobeLava->InvalidateLights();
+	//m_NearGlobeLavaFog->InvalidateLights();
+	//m_NearRingworld->InvalidateLights();
+	//m_NearRingworldFog->InvalidateLights();
+	//m_NearRingworldGlow->InvalidateLights();
+	//m_NearRingworldGlowFog->InvalidateLights();
+	//m_NearStar->InvalidateLights();
+	//m_Nebula->InvalidateLights();
+	//m_PhotonSphere->InvalidateLights();
+	//m_Rain->InvalidateLights();
+	//m_RainRingworld->InvalidateLights();
+	m_RingworldFlag->InvalidateLights();
+	//m_RingworldFlora->InvalidateLights();
+	//m_RingworldHull->InvalidateLights();
+	//m_RingworldHullFog->InvalidateLights();
+	//m_RingworldLitFlora->InvalidateLights();
+	//m_RingworldStatue->InvalidateLights();
+	//m_RingworldTerrainLitFlora->InvalidateLights();
+	//m_RingworldTerrainStatue->InvalidateLights();
+	m_Rock->InvalidateLights();
+	m_RockRingworld->InvalidateLights();
+	m_Sc->InvalidateLights();
+	m_ScFog->InvalidateLights();
+	m_ScGlobe->InvalidateLights();
+	m_ScGlobeFog->InvalidateLights();
+	m_ScRingworld->InvalidateLights();
+	m_ScRingworldFog->InvalidateLights();
+	//m_ShadowSquare->InvalidateLights();
+	//m_Shield->InvalidateLights();
+	//m_ShieldHits->InvalidateLights();
+	//m_SkyBox->InvalidateLights();
+	//m_Snow->InvalidateLights();
+	//m_SnowRingworld->InvalidateLights();
+	//m_Splat->InvalidateLights();
+	//m_SpriteActualSize->InvalidateLights();
+	//m_SpriteSize->InvalidateLights();
+	//m_SpriteSizeColor->InvalidateLights();
+	//m_TerrainLit->InvalidateLights();
+	//m_TerrainLitFlora->InvalidateLights();
+	//m_TexBar->InvalidateLights();
+	//m_TexOffset->InvalidateLights();
+	//m_Texture->InvalidateLights();
+	//m_WarpTunnel->InvalidateLights();
+	//m_Water->InvalidateLights();
+	//m_WaterNoBump->InvalidateLights();
+	//m_WaterNoBumpNoHole->InvalidateLights();
+	//m_WaterNoHole->InvalidateLights();
+	//m_WaterRingworld->InvalidateLights();
+	//m_WaterRingworldNoBump->InvalidateLights();
+	//m_WaterRingworldNoBumpNoHole->InvalidateLights();
+	//m_WaterRingworldNoHole->InvalidateLights();
+}
+
+void AuGLSL::InvalidateSuns()
+{
+	m_Animal->InvalidateSuns();
+	m_AnimalFog->InvalidateSuns();
+	m_AnimalGlobe->InvalidateSuns();
+	m_AnimalGlobeFog->InvalidateSuns();
+	m_AnimalRingworld->InvalidateSuns();
+	m_AnimalRingworldFog->InvalidateSuns();
+	m_AnimalClothing->InvalidateSuns();
+	m_AnimalClothingFog->InvalidateSuns();
+	m_AnimalClothingGlobe->InvalidateSuns();
+	m_AnimalClothingGlobeFog->InvalidateSuns();
+	m_AnimalClothingRingworld->InvalidateSuns();
+	m_AnimalClothingRingworldFog->InvalidateSuns();
+	m_AnimalHair->InvalidateSuns();
+	m_AnimalHairFog->InvalidateSuns();
+	m_AnimalHairGlobe->InvalidateSuns();
+	m_AnimalHairGlobeFog->InvalidateSuns();
+	m_AnimalHairRingworld->InvalidateSuns();
+	m_AnimalHairRingworldFog->InvalidateSuns();
+	m_AquaticFlora->InvalidateSuns();
+	m_AquaticFloraRingworld->InvalidateSuns();
+	//m_Atmosphere->InvalidateSuns();
+	//m_AtmosphereRingworld->InvalidateSuns();
+	//m_BlackHole->InvalidateSuns();
+	//m_BlackHoleSphere->InvalidateSuns();
+	m_Body->InvalidateSuns();
+	m_BodyFog->InvalidateSuns();
+	m_BodyFogGlobe->InvalidateSuns();
+	m_BodyGlobe->InvalidateSuns();
+	m_BodyFogRingworld->InvalidateSuns();
+	m_BodyRingworld->InvalidateSuns();
+	//m_Cloud->InvalidateSuns();
+	//m_CloudRingworld->InvalidateSuns();
+	//m_Color->InvalidateSuns();
+	//m_FarGlobe->InvalidateSuns();
+	//m_FarGlobeLit->InvalidateSuns();
+	//m_FarGlobeLitClouds->InvalidateSuns();
+	//m_FarGlobeLitLava->InvalidateSuns();
+	//m_FarGlobeLitLavaClouds->InvalidateSuns();
+	//m_FarRingworldLit->InvalidateSuns();
+	//m_FarRingworldLitClouds->InvalidateSuns();
+	//m_FarStar->InvalidateSuns();
+	m_Flag->InvalidateSuns();
+	m_Flora->InvalidateSuns();
+	m_FloraShade->InvalidateSuns();
+	m_FloraRingworld->InvalidateSuns();
+	//m_GalaxyCloud->InvalidateSuns();
+	//m_GalaxyStar->InvalidateSuns();
+	//m_GasGiant->InvalidateSuns();
+	//m_GasGiantLayer->InvalidateSuns();
+	//m_Globe->InvalidateSuns();
+	//m_GlobeFlora->InvalidateSuns();
+	//m_GlobeLit->InvalidateSuns();
+	//m_GlobeLitFlora->InvalidateSuns();
+	//m_Lava->InvalidateSuns();
+	//m_LavaNoBump->InvalidateSuns();
+	//m_Line->InvalidateSuns();
+	//m_LineFog->InvalidateSuns();
+	m_Model->InvalidateSuns();
+	m_ModelTex->InvalidateSuns();
+	m_ModelTexColor->InvalidateSuns();
+	m_ModelTexFog->InvalidateSuns();
+	m_ModelTexFogGlobe->InvalidateSuns();
+	m_ModelTexFogRingworld->InvalidateSuns();
+	//m_NearGlobe->InvalidateSuns();
+	//m_NearGlobeFog->InvalidateSuns();
+	//m_NearGlobeLava->InvalidateSuns();
+	//m_NearGlobeLavaFog->InvalidateSuns();
+	//m_NearRingworld->InvalidateSuns();
+	//m_NearRingworldFog->InvalidateSuns();
+	//m_NearRingworldGlow->InvalidateSuns();
+	//m_NearRingworldGlowFog->InvalidateSuns();
+	//m_NearStar->InvalidateSuns();
+	//m_Nebula->InvalidateSuns();
+	//m_PhotonSphere->InvalidateSuns();
+	//m_Rain->InvalidateSuns();
+	//m_RainRingworld->InvalidateSuns();
+	m_RingworldFlag->InvalidateSuns();
+	//m_RingworldFlora->InvalidateSuns();
+	//m_RingworldHull->InvalidateSuns();
+	//m_RingworldHullFog->InvalidateSuns();
+	//m_RingworldLitFlora->InvalidateSuns();
+	//m_RingworldStatue->InvalidateSuns();
+	//m_RingworldTerrainLitFlora->InvalidateSuns();
+	//m_RingworldTerrainStatue->InvalidateSuns();
+	m_Rock->InvalidateSuns();
+	m_RockRingworld->InvalidateSuns();
+	m_Sc->InvalidateSuns();
+	m_ScFog->InvalidateSuns();
+	m_ScGlobe->InvalidateSuns();
+	m_ScGlobeFog->InvalidateSuns();
+	m_ScRingworld->InvalidateSuns();
+	m_ScRingworldFog->InvalidateSuns();
+	//m_ShadowSquare->InvalidateSuns();
+	//m_Shield->InvalidateSuns();
+	//m_ShieldHits->InvalidateSuns();
+	//m_SkyBox->InvalidateSuns();
+	//m_Snow->InvalidateSuns();
+	//m_SnowRingworld->InvalidateSuns();
+	//m_Splat->InvalidateSuns();
+	//m_SpriteActualSize->InvalidateSuns();
+	//m_SpriteSize->InvalidateSuns();
+	//m_SpriteSizeColor->InvalidateSuns();
+	//m_TerrainLit->InvalidateSuns();
+	//m_TerrainLitFlora->InvalidateSuns();
+	//m_TexBar->InvalidateSuns();
+	//m_TexOffset->InvalidateSuns();
+	//m_Texture->InvalidateSuns();
+	//m_WarpTunnel->InvalidateSuns();
+	//m_Water->InvalidateSuns();
+	//m_WaterNoBump->InvalidateSuns();
+	//m_WaterNoBumpNoHole->InvalidateSuns();
+	//m_WaterNoHole->InvalidateSuns();
+	//m_WaterRingworld->InvalidateSuns();
+	//m_WaterRingworldNoBump->InvalidateSuns();
+	//m_WaterRingworldNoBumpNoHole->InvalidateSuns();
+	//m_WaterRingworldNoHole->InvalidateSuns();
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+bool AuRenderCounters::s_On = false;
+
+struct AuContentCloakState
+{
+	bool								on;
+	float								cloak[4];
+	AuMatrix4x4							shipMV;
+	AuMatrix4x4							projection;
+	AuMatrix4x4							eye;
+	AuMatrix4x4							clip;
+	unsigned int						serial;
+	QAtomicPointer<const AuGLSLProgram>	program;
+	AuContentCloakState(unsigned int s) : on(false), serial(s), program(0)
+	{
+		Off();
+	}
+	void Off()
+	{
+		on = false;
+		cloak[0] = cloak[1] = cloak[2] = cloak[3] = 0.f;
+		shipMV = projection = eye = clip = AuMatrix4x4();
+	}
+};
+static const unsigned int c_ContentCloakOffSerial = 1;
+static QAtomicInteger<unsigned int> s_ContentCloakSerialNext(2);
+static thread_local AuContentCloakState* t_ContentCloak = 0;
+static QBasicMutex s_ContentCloakAllLock;
+static QList<AuContentCloakState*>* s_ContentCloakAll = 0;
+
+static unsigned int ContentCloakNextSerial()
+{
+	unsigned int s;
+	do
+		s = s_ContentCloakSerialNext.fetchAndAddRelaxed(1);
+	while(s <= c_ContentCloakOffSerial);
+	return s;
+}
+
+static AuContentCloakState& ContentCloakMine()
+{
+	if(!t_ContentCloak)
+	{
+		AuContentCloakState* s = new AuContentCloakState(ContentCloakNextSerial());
+		QMutexLocker lock(&s_ContentCloakAllLock);
+		if(!s_ContentCloakAll)
+			s_ContentCloakAll = new QList<AuContentCloakState*>;
+		s_ContentCloakAll->append(s);
+		t_ContentCloak = s;
+	}
+	return *t_ContentCloak;
+}
+
+struct AuThreadDrawCounters
+{
+	quint64								draws;
+	quint64								vertices;
+	quint64								frameStartDraws;
+	quint64								frameStartVertices;
+	const void*							program;
+	QHash<const void*, quint64>			frameDraws;
+	QHash<const void*, quint64>			frameVertices;
+	QHash<const void*, quint64>			secondDraws;
+	QHash<const void*, quint64>			secondVertices;
+	quint64								worstDraws;
+	quint64								worstVertices;
+	QHash<const void*, quint64>			worstByDraws;
+	QHash<const void*, quint64>			worstByVertices;
+
+	AuThreadDrawCounters() : draws(0), vertices(0), frameStartDraws(0), frameStartVertices(0), program(0), worstDraws(0),
+			worstVertices(0)
+	{
+	}
+};
+static thread_local AuThreadDrawCounters* t_DrawCounters = 0;
+static QAtomicInteger<quint64> s_AllDraws(0);
+static QAtomicInteger<quint64> s_AllVertices(0);
+static QMutex s_ProgramNamesLock;
+static QHash<const void*, QString> s_ProgramNames;
+
+static AuThreadDrawCounters& DrawCountersMine()
+{
+	if(!t_DrawCounters)
+		t_DrawCounters = new AuThreadDrawCounters;
+	return *t_DrawCounters;
+}
+
+void AuRenderCounters::NameProgram(const void* program, const char* name)
+{
+	if(!s_On)
+		return;
+	DrawCountersMine().program = program;
+	if(program && name)
+	{
+		QMutexLocker lock(&s_ProgramNamesLock);
+		if(!s_ProgramNames.contains(program))
+			s_ProgramNames.insert(program, QString(name));
+	}
+}
+
+void AuRenderCounters::NameProgram(const void* program, const QString& name)
+{
+	if(!s_On)
+		return;
+	DrawCountersMine().program = program;
+	if(program)
+	{
+		QMutexLocker lock(&s_ProgramNamesLock);
+		s_ProgramNames.insert(program, name);
+	}
+}
+
+void AuRenderCounters::CountDraw(quint64 vertices)
+{
+	AuThreadDrawCounters& c = DrawCountersMine();
+	c.draws++;
+	c.vertices += vertices;
+	c.frameDraws[c.program]++;
+	c.frameVertices[c.program] += vertices;
+	s_AllDraws.fetchAndAddRelaxed(1);
+	s_AllVertices.fetchAndAddRelaxed(vertices);
+}
+
+quint64 AuRenderCounters::ThreadDraws()
+{
+	return DrawCountersMine().draws;
+}
+
+quint64 AuRenderCounters::ThreadVertices()
+{
+	return DrawCountersMine().vertices;
+}
+
+quint64 AuRenderCounters::AllDraws()
+{
+	return s_AllDraws.loadRelaxed();
+}
+
+quint64 AuRenderCounters::AllVertices()
+{
+	return s_AllVertices.loadRelaxed();
+}
+
+void AuRenderCounters::FrameBoundary()
+{
+	AuThreadDrawCounters& c = DrawCountersMine();
+	quint64 draws = c.draws - c.frameStartDraws;
+	quint64 vertices = c.vertices - c.frameStartVertices;
+	for(QHash<const void*, quint64>::const_iterator it = c.frameDraws.cbegin(); it != c.frameDraws.cend(); it++)
+		if(it.value())
+			c.secondDraws[it.key()] += it.value();
+	for(QHash<const void*, quint64>::const_iterator it = c.frameVertices.cbegin(); it != c.frameVertices.cend(); it++)
+		if(it.value())
+			c.secondVertices[it.key()] += it.value();
+	if(draws > c.worstDraws)
+	{
+		c.worstDraws = draws;
+		c.worstVertices = vertices;
+		c.worstByDraws = c.frameDraws;
+		c.worstByVertices = c.frameVertices;
+	}
+	for(QHash<const void*, quint64>::iterator it = c.frameDraws.begin(); it != c.frameDraws.end(); it++)
+		it.value() = 0;
+	for(QHash<const void*, quint64>::iterator it = c.frameVertices.begin(); it != c.frameVertices.end(); it++)
+		it.value() = 0;
+	c.frameStartDraws = c.draws;
+	c.frameStartVertices = c.vertices;
+}
+
+static bool ByCountDesc(const QPair<quint64, QString>& a, const QPair<quint64, QString>& b)
+{
+	return a.first > b.first;
+}
+
+static QString ProgramList(const QHash<const void*, quint64>& draws, const QHash<const void*, quint64>& vertices, int frames)
+{
+	QMap<QString, quint64> byName;
+	QMap<QString, quint64> trisByName;
+	{
+		QMutexLocker lock(&s_ProgramNamesLock);
+		for(QHash<const void*, quint64>::const_iterator it = draws.cbegin(); it != draws.cend(); it++)
+		{
+			if(!it.value())
+				continue;
+			QString name = it.key() ? s_ProgramNames.value(it.key(), QString("unnamed")) : QString("no program");
+			byName[name] += it.value();
+			trisByName[name] += vertices.value(it.key()) / 3;
+		}
+	}
+	QList<QPair<quint64, QString>> sorted;
+	for(QMap<QString, quint64>::const_iterator it = byName.cbegin(); it != byName.cend(); it++)
+		sorted.append(qMakePair(it.value(), it.key()));
+	std::sort(sorted.begin(), sorted.end(), ByCountDesc);
+	QStringList parts;
+	for(QList<QPair<quint64, QString> >::const_iterator si = sorted.cbegin(); si != sorted.cend(); si++)
+	{
+		quint64 perFrame = frames > 0 ? (si->first + frames/2) / frames : si->first;
+		quint64 tris = trisByName.value(si->second);
+		quint64 trisPerFrame = frames > 0 ? (tris + frames/2) / frames : tris;
+		if(perFrame)
+			parts.append(QString("%1 %2 (%3k tris)").arg(si->second).arg(perFrame).arg((trisPerFrame + 500) / 1000));
+	}
+	return parts.join(", ");
+}
+
+QString AuRenderCounters::TakeProgramReport(int frames)
+{
+	AuThreadDrawCounters& c = DrawCountersMine();
+	QString report = ProgramList(c.secondDraws, c.secondVertices, frames);
+	c.secondDraws.clear();
+	c.secondVertices.clear();
+	return report;
+}
+
+QString AuRenderCounters::TakeWorstFrameReport()
+{
+	AuThreadDrawCounters& c = DrawCountersMine();
+	QString report = QString("%1 draw calls and %2k triangles: %3").arg(c.worstDraws).arg((c.worstVertices/3 + 500)/1000)
+			.arg(ProgramList(c.worstByDraws, c.worstByVertices, 1));
+	c.worstDraws = 0;
+	c.worstVertices = 0;
+	c.worstByDraws.clear();
+	c.worstByVertices.clear();
+	return report;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+#include <QCoreApplication>
+#include <QEvent>
+#include <QThread>
+#ifndef GL_TIME_ELAPSED
+#define GL_TIME_ELAPSED					0x88BF
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT					0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE		0x8867
+#endif
+
+static const int c_PerfGpuFrames = 3;
+static const int c_PerfGpuSegments = 256;
+
+struct AuPerfGpuSegment
+{
+	int									pass;
+	GLuint								query;
+};
+
+struct AuPerfGpuFrame
+{
+	QVector<AuPerfGpuSegment>			segments;
+	int									used;
+	bool								pending;
+	bool								overflow;
+
+	AuPerfGpuFrame() : used(0), pending(false), overflow(false)
+	{
+	}
+};
+
+struct AuPerfState
+{
+	QOpenGLContext*						context;
+	AuOpenGLFunctions*					gl;
+	bool								timerQueries;
+	bool								inFrame;
+	int									frame;
+	AuPerfGpuFrame						frames[c_PerfGpuFrames];
+	int									openPass;
+	int									scopePass;
+	quint64								gpuNs[AuPerfTimers::GP_Count];
+	quint64								passCalls[AuPerfTimers::GP_Count];
+	int									callFrames;
+	int									changes;
+	int									maxChanges;
+	int									gpuFrames;
+	int									gpuDropped;
+	int									gpuOverflow;
+	qint64								cpuNs[AuPerfTimers::CP_Count];
+	QElapsedTimer						clock;
+	qint64								frameStartNs;
+	qint64								prevEndNs;
+	qint64								composeStartNs;
+	qint64								composeNs;
+	qint64								logWindowNs;
+	int									logLines;
+	qint64								detailNs[AuPerfTimers::CD_Count];
+	int									detailCount[AuPerfTimers::CD_Count];
+	const char*							syncWorstKind;
+	const char*							syncWorstClass;
+	qint64								syncWorstNs;
+	quint64								frameSerial;
+	int									eventDepth;
+	qint64								pacedNext;
+	qint64								eventsNs;
+	int									events;
+	QString								eventWorst[3];
+	qint64								eventWorstNs[3];
+
+	AuPerfState() : context(0), gl(0), timerQueries(false), inFrame(false), frame(0), openPass(-1), scopePass(0),
+			callFrames(0), changes(0), maxChanges(0), gpuFrames(0), gpuDropped(0), gpuOverflow(0), frameStartNs(0),
+			prevEndNs(-1), composeStartNs(-1), composeNs(0), logWindowNs(-2000000000LL), logLines(0), syncWorstKind(0),
+			syncWorstClass(0), syncWorstNs(0), frameSerial(0), eventDepth(0), pacedNext(0), eventsNs(0), events(0)
+	{
+		for(int p=0; p<AuPerfTimers::GP_Count; p++)
+		{
+			gpuNs[p] = 0;
+			passCalls[p] = 0;
+		}
+		for(int c=0; c<AuPerfTimers::CP_Count; c++)
+			cpuNs[c] = 0;
+		for(int d=0; d<AuPerfTimers::CD_Count; d++)
+		{
+			detailNs[d] = 0;
+			detailCount[d] = 0;
+		}
+		for(int w=0; w<3; w++)
+			eventWorstNs[w] = 0;
+		clock.start();
+	}
+};
+
+static AuPerfState& Perf()
+{
+	static AuPerfState s;
+	return s;
+}
+
+static inline bool PerfHere(const AuPerfState& s)
+{
+	return s.inFrame && QOpenGLContext::currentContext() == s.context;
+}
+
+static void PerfGpuSwitch(AuPerfState& s, int pass)
+{
+	if(!s.timerQueries)
+		return;
+	s.changes++;
+	if(s.openPass >= 0)
+	{
+		s.gl->glEndQuery(GL_TIME_ELAPSED);
+		s.openPass = -1;
+	}
+	AuPerfGpuFrame& f = s.frames[s.frame % c_PerfGpuFrames];
+	if(f.used >= c_PerfGpuSegments)
+	{
+		f.overflow = true;
+		return;
+	}
+	if(f.used >= f.segments.size())
+	{
+		AuPerfGpuSegment seg;
+		seg.pass = pass;
+		seg.query = 0;
+		s.gl->glGenQueries(1, &seg.query);
+		if(!seg.query)
+		{
+			f.overflow = true;
+			return;
+		}
+		f.segments.append(seg);
+	}
+	AuPerfGpuSegment& seg = f.segments[f.used++];
+	seg.pass = pass;
+	s.gl->glBeginQuery(GL_TIME_ELAPSED, seg.query);
+	s.openPass = pass;
+}
+
+static void PerfGpuHarvest(AuPerfState& s, AuPerfGpuFrame& f, bool last)
+{
+	if(!f.pending)
+		return;
+	quint64 ns[AuPerfTimers::GP_Count];
+	for(int p=0; p<AuPerfTimers::GP_Count; p++)
+		ns[p] = 0;
+	bool ready = f.used > 0;
+	for(int i=f.used-1; ready && i>=0; i--)
+	{
+		GLuint available = 0;
+		s.gl->glGetQueryObjectuiv(f.segments[i].query, GL_QUERY_RESULT_AVAILABLE, &available);
+		if(!available)
+		{
+			ready = false;
+			break;
+		}
+		GLuint elapsed = 0;
+		s.gl->glGetQueryObjectuiv(f.segments[i].query, GL_QUERY_RESULT, &elapsed);
+		ns[f.segments[i].pass] += elapsed;
+	}
+	if(!ready)
+	{
+		if(last)
+		{
+			f.pending = false;
+			s.gpuDropped++;
+		}
+		return;
+	}
+	for(int p=0; p<AuPerfTimers::GP_Count; p++)
+		s.gpuNs[p] += ns[p];
+	s.gpuFrames++;
+	if(f.overflow)
+		s.gpuOverflow++;
+	f.pending = false;
+}
+
+void AuPerfTimers::BeginFrame(AuOpenGLFunctions& GLf)
+{
+	AuPerfState& s = Perf();
+	QOpenGLContext* context = QOpenGLContext::currentContext();
+	if(s.inFrame && s.openPass >= 0 && s.context == context && s.gl)
+		s.gl->glEndQuery(GL_TIME_ELAPSED);
+	s.inFrame = false;
+	s.openPass = -1;
+	if(!AuRenderCounters::s_On || !context)
+		return;
+	if(context != s.context)
+	{
+		for(int i=0; i<c_PerfGpuFrames; i++)
+			s.frames[i] = AuPerfGpuFrame();
+		s.context = context;
+		s.timerQueries = context->hasExtension(QByteArrayLiteral("GL_ARB_timer_query"))
+				|| context->format().version() >= qMakePair(3, 3);
+	}
+	s.gl = &GLf;
+	s.frameStartNs = s.clock.nsecsElapsed();
+	for(int c=0; c<CP_Count; c++)
+		s.cpuNs[c] = 0;
+	for(int d=0; d<CD_Count; d++)
+	{
+		s.detailNs[d] = 0;
+		s.detailCount[d] = 0;
+	}
+	s.syncWorstNs = 0;
+	s.inFrame = true;
+	s.scopePass = GP_Other;
+	s.changes = 0;
+	if(s.timerQueries)
+	{
+		PerfGpuHarvest(s, s.frames[(s.frame + 1) % c_PerfGpuFrames], false);
+		AuPerfGpuFrame& f = s.frames[s.frame % c_PerfGpuFrames];
+		PerfGpuHarvest(s, f, true);
+		f.used = 0;
+		f.overflow = false;
+		PerfGpuSwitch(s, GP_Other);
+	}
+}
+
+static QString PerfMs(qint64 ns)
+{
+	return QString::number(ns/1000000., 'f', 1);
+}
+
+QString AuPerfTimers::EndFrame(int capFps, int syncItems)
+{
+	AuPerfState& s = Perf();
+	if(!s.inFrame)
+		return QString();
+	if(s.timerQueries && QOpenGLContext::currentContext() == s.context)
+	{
+		if(s.openPass >= 0)
+		{
+			s.gl->glEndQuery(GL_TIME_ELAPSED);
+			s.openPass = -1;
+		}
+		AuPerfGpuFrame& f = s.frames[s.frame % c_PerfGpuFrames];
+		f.pending = f.used > 0;
+		s.frame++;
+	}
+	s.inFrame = false;
+	s.callFrames++;
+	s.maxChanges = MAX(s.changes, s.maxChanges);
+	s.frameSerial++;
+	qint64 now = s.clock.nsecsElapsed();
+	qint64 work = now - s.frameStartNs;
+	qint64 gap = s.prevEndNs >= 0 ? s.frameStartNs - s.prevEndNs : 0;
+	s.prevEndNs = now;
+	qint64 paced = s.pacedNext, eventsNs = s.eventsNs;
+	int events = s.events;
+	QString eventWorst[3];
+	qint64 eventWorstNs[3];
+	for(int i=0; i<3; i++)
+	{
+		eventWorst[i] = s.eventWorst[i];
+		eventWorstNs[i] = s.eventWorstNs[i];
+		s.eventWorst[i].clear();
+		s.eventWorstNs[i] = 0;
+	}
+	s.pacedNext = 0;
+	s.eventsNs = 0;
+	s.events = 0;
+
+	qint64 limit = 25000000;
+	if(capFps > 0)
+		limit = MAX(1500000000LL/capFps, limit);
+	if(gap + work <= limit)
+		return QString();
+	if(now - s.logWindowNs >= 1000000000LL)
+	{
+		s.logWindowNs = now;
+		s.logLines = 0;
+	}
+	if(s.logLines >= 5)
+		return QString();
+	s.logLines++;
+	const qint64* c = s.cpuNs;
+	qint64 scene = MAX(c[CP_Scene] - c[CP_Shadow], (qint64)0);
+	qint64 rest = work - c[CP_Sync] - c[CP_Anim] - c[CP_Lock] - c[CP_Create] - c[CP_Scene] - c[CP_Portrait];
+	if(rest < 0)
+		rest = 0;
+	QString line = QString("long frame: %1 ms = gap %2 (last compose+swap %3) + work %4: sync %5 (%6 items), animate %7, lock+clear %8, "
+			"create %9, shadows %10, scene %11, portrait %12, hud+other %13")
+			.arg(PerfMs(gap + work)).arg(PerfMs(gap)).arg(PerfMs(s.composeNs)).arg(PerfMs(work)).arg(PerfMs(c[CP_Sync])).arg(syncItems)
+			.arg(PerfMs(c[CP_Anim])).arg(PerfMs(c[CP_Lock])).arg(PerfMs(c[CP_Create])).arg(PerfMs(c[CP_Shadow])).arg(PerfMs(scene))
+			.arg(PerfMs(c[CP_Portrait])).arg(PerfMs(rest));
+
+	static const char* const detailNames[CD_Count] = { "terrain uploads", "plant uploads", "uploads deferred", "flora textures",
+			"shader rebuild", "trash delete", "scene lock wait", "globe create", "plant sync work",
+			"view smoothing" };
+	QStringList detail;
+	for(int d=0; d<CD_Count; d++)
+	{
+		if(d == CD_UploadDeferred)
+		{
+			if(s.detailCount[d] > 0)
+				detail.append(QString("%1 %2").arg(detailNames[d]).arg(s.detailCount[d]));
+		}
+		else if(s.detailNs[d] >= 100000)
+			detail.append(QString("%1 %2 (%3)").arg(detailNames[d]).arg(s.detailCount[d]).arg(PerfMs(s.detailNs[d])));
+	}
+	if(s.syncWorstKind && s.syncWorstNs >= 100000)
+		detail.append(QString("slowest sync item %1 %2 %3").arg(s.syncWorstKind).arg(s.syncWorstClass ? s.syncWorstClass : "")
+				.arg(PerfMs(s.syncWorstNs)));
+	if(!detail.isEmpty())
+		line += "; detail: " + detail.join(", ");
+
+	if(gap > 0)
+	{
+		line += QString("; gap: paced wait %1, events %2 (%3)").arg(PerfMs(paced)).arg(events).arg(PerfMs(eventsNs));
+		QStringList worst;
+		for(int i=0; i<3; i++)
+			if(eventWorstNs[i] > 0)
+				worst.append(QString("%1 %2").arg(eventWorst[i]).arg(PerfMs(eventWorstNs[i])));
+		if(!worst.isEmpty())
+			line += ", slowest " + worst.join(", ");
+	}
+	return line;
+}
+
+void AuPerfTimers::AddDetail(int detail, qint64 ns)
+{
+	AuPerfState& s = Perf();
+	if(PerfHere(s) && detail >= 0 && detail < CD_Count)
+	{
+		s.detailNs[detail] += ns;
+		s.detailCount[detail]++;
+	}
+}
+
+void AuPerfTimers::AddSyncItem(const char* kind, const char* atomClass, qint64 ns)
+{
+	AuPerfState& s = Perf();
+	if(PerfHere(s) && ns > s.syncWorstNs)
+	{
+		s.syncWorstNs = ns;
+		s.syncWorstKind = kind;
+		s.syncWorstClass = atomClass;
+	}
+}
+
+void AuPerfTimers::AddPacedWait(qint64 ns)
+{
+	Perf().pacedNext = ns;
+}
+
+static QString PerfEventTypeName(int type)
+{
+	switch(type)
+	{
+	case QEvent::Timer:
+		return QString("timer");
+	case QEvent::MetaCall:
+		return QString("queued call");
+	case QEvent::DeferredDelete:
+		return QString("delete later");
+	case QEvent::UpdateRequest:
+		return QString("update request");
+	case QEvent::Paint:
+		return QString("paint");
+	case QEvent::KeyPress:
+	case QEvent::KeyRelease:
+		return QString("key");
+	case QEvent::MouseButtonPress:
+	case QEvent::MouseButtonRelease:
+	case QEvent::MouseButtonDblClick:
+	case QEvent::MouseMove:
+		return QString("mouse");
+	case QEvent::Wheel:
+		return QString("wheel");
+	case QEvent::Show:
+		return QString("show");
+	case QEvent::Resize:
+		return QString("resize");
+	case QEvent::LayoutRequest:
+		return QString("layout");
+	default:
+		return QString("event %1").arg(type);
+	}
+}
+
+bool AuMainEventTimer::Begin(QObject* receiver, QEvent* event)
+{
+	const QCoreApplication* app = QCoreApplication::instance();
+	if(!app || QThread::currentThread() != app->thread())
+		return false;
+	AuPerfState& s = Perf();
+	m_Outer = s.eventDepth++ == 0;
+	if(m_Outer)
+	{
+		m_Class = receiver ? receiver->metaObject()->className() : "?";
+		const QObject* parent = receiver ? receiver->parent() : 0;
+		m_Parent = parent ? parent->metaObject()->className() : 0;
+		m_Type = event ? (int)event->type() : 0;
+		m_Frame = s.frameSerial;
+		m_StartNs = s.clock.nsecsElapsed();
+	}
+	return true;
+}
+
+void AuMainEventTimer::End()
+{
+	AuPerfState& s = Perf();
+	s.eventDepth--;
+	if(!m_Outer || s.frameSerial != m_Frame)
+		return;
+	qint64 ns = s.clock.nsecsElapsed() - m_StartNs;
+	s.eventsNs += ns;
+	s.events++;
+	int slot = -1;
+	for(int i=0; i<3; i++)
+		if(ns > s.eventWorstNs[i] && (slot < 0 || s.eventWorstNs[i] < s.eventWorstNs[slot]))
+			slot = i;
+	if(slot < 0 || ns < 1000000)
+		return;
+	s.eventWorstNs[slot] = ns;
+	s.eventWorst[slot] = m_Parent ? QString("%1(%2) %3").arg(m_Class).arg(m_Parent).arg(PerfEventTypeName(m_Type))
+			: QString("%1 %2").arg(m_Class).arg(PerfEventTypeName(m_Type));
+}
+
+int AuPerfTimers::PushGpuPass(int pass)
+{
+	AuPerfState& s = Perf();
+	if(!PerfHere(s) || pass < 0 || pass >= GP_Count)
+		return -1;
+	s.passCalls[pass]++;
+	int restore = s.scopePass;
+	if(pass != s.scopePass)
+	{
+		s.scopePass = pass;
+		PerfGpuSwitch(s, pass);
+	}
+	return restore;
+}
+
+void AuPerfTimers::PopGpuPass(int pass)
+{
+	AuPerfState& s = Perf();
+	if(!PerfHere(s) || pass < 0 || pass >= GP_Count)
+		return;
+	if(pass != s.scopePass)
+	{
+		s.scopePass = pass;
+		PerfGpuSwitch(s, pass);
+	}
+}
+
+void AuPerfTimers::AddCpuNs(int phase, qint64 ns)
+{
+	AuPerfState& s = Perf();
+	if(PerfHere(s) && phase >= 0 && phase < CP_Count)
+		s.cpuNs[phase] += ns;
+}
+
+void AuPerfTimers::ComposeStarted()
+{
+	AuPerfState& s = Perf();
+	s.composeStartNs = s.clock.nsecsElapsed();
+}
+
+void AuPerfTimers::ComposeFinished()
+{
+	AuPerfState& s = Perf();
+	if(s.composeStartNs >= 0)
+	{
+		s.composeNs = s.clock.nsecsElapsed() - s.composeStartNs;
+		s.composeStartNs = -1;
+	}
+}
+
+static double PerfFrameMs(quint64 ns, int frames)
+{
+	return frames > 0 ? ns/1000000./frames : 0.;
+}
+
+QString AuPerfTimers::TakeGpuReport()
+{
+	AuPerfState& s = Perf();
+	if(!s.timerQueries)
+		return QString("timer queries not available");
+	static const char* const names[GP_Count] = { "other", "sun shadows", "light shadows", "sky/far", "terrain", "plants/rocks",
+			"structures/ships", "water", "atmosphere/clouds", "other scene", "hud", "backdrop", "suns", "nebula/warp",
+			"cloud march", "cloud temporal", "cloud blur+upsample", "cloud glare", "cloud shadow", "air scatter+AO", "haze sheets",
+			"AtmScatter", "far globe/tint", "depth/color copies" };
+	int frames = s.gpuFrames;
+	quint64 total = 0, family = s.gpuNs[GP_Atmosphere];
+	for(int p=GP_CloudMarch; p<GP_Count; p++)
+		family += s.gpuNs[p];
+	QStringList parts, split;
+	for(int p=0; p<GP_Count; p++)
+	{
+		total += s.gpuNs[p];
+		if(p < GP_CloudMarch)
+			parts.append(QString("%1 %2").arg(names[p]).arg(PerfFrameMs(p == GP_Atmosphere ? family : s.gpuNs[p], frames), 0, 'f', 2));
+	}
+	split.append(QString("old shells/other %1").arg(PerfFrameMs(s.gpuNs[GP_Atmosphere], frames), 0, 'f', 2));
+	for(int p=GP_CloudMarch; p<GP_Count; p++)
+		split.append(QString("%1 %2 (x%3)").arg(names[p]).arg(PerfFrameMs(s.gpuNs[p], frames), 0, 'f', 2)
+				.arg(s.callFrames > 0 ? (double)s.passCalls[p]/s.callFrames : 0., 0, 'f', 1));
+	QString report = QString("%1 frames timed, %2 dropped, %3 over %4 pass changes; %5; total %6; atmosphere/clouds split: %7; "
+			"most pass changes in a frame %8")
+			.arg(frames).arg(s.gpuDropped).arg(s.gpuOverflow).arg(c_PerfGpuSegments).arg(parts.join(", "))
+			.arg(PerfFrameMs(total, frames), 0, 'f', 2).arg(split.join(", ")).arg(s.maxChanges);
+	for(int p=0; p<GP_Count; p++)
+	{
+		s.gpuNs[p] = 0;
+		s.passCalls[p] = 0;
+	}
+	s.callFrames = 0;
+	s.maxChanges = 0;
+	s.gpuFrames = 0;
+	s.gpuDropped = 0;
+	s.gpuOverflow = 0;
+	return report;
+}
+
+bool AuGLSLShader::s_PerPixelLighting = false;
+float AuGLSLShader::s_PerPixelSkinGloss = .4f;
+float AuGLSLShader::s_PerPixelClothGloss = .1f;
+float AuGLSLShader::s_PerPixelHairGloss = .5f;
+bool AuGLSLShader::s_Shadows = false;
+bool AuGLSLShader::s_ShadowsDebug = false;
+bool AuGLSLShader::s_ShadowMaps = true;
+bool AuGLSLShader::s_ShadowMapsSupported = true;
+int AuGLSLShader::s_ShadowMapSoftness = 1;
+
+int AuGLSLShader::s_ShadowMapSize = 2048;
+double AuGLSLShader::s_ShadowMapRadius = 500 * 3.28083989501312;
+double AuGLSLShader::s_ShadowMapBias = 1;
+unsigned int AuGLSLShader::s_ShadowCasters = (1u << SSF_Count) - 1;
+bool AuGLSLShader::s_ShadowSecondSun = false;
+int AuGLSLShader::s_ShadowLights = 0;
+double AuGLSLShader::s_ShadowCasterLimit[SSF_Count] = { 5000 * 3.28083989501312, 5000 * 3.28083989501312,
+		100 * 3.28083989501312, 150 * 3.28083989501312 };
+
+static float ValidGloss(float gloss)
+{
+	if(!(gloss >= 0.f))
+		return 0.f;
+	return gloss > 1.f ? 1.f : gloss;
+}
+unsigned int AuGLSLShader::s_VariantSerial = 1;
+
+void AuGLSLShader::SetPerPixelLighting(bool on)
+{
+	if(s_PerPixelLighting != on)
+		s_VariantSerial++;
+	s_PerPixelLighting = on;
+}
+
+void AuGLSLShader::SetPerPixelSkinGloss(float gloss)
+{
+	if(!(gloss >= 0.f))
+		gloss = 0.f;
+	if(gloss > 1.f)
+		gloss = 1.f;
+	if(s_PerPixelSkinGloss != gloss)
+		s_VariantSerial++;
+	s_PerPixelSkinGloss = gloss;
+}
+
+void AuGLSLShader::SetPerPixelClothGloss(float gloss)
+{
+	gloss = ValidGloss(gloss);
+	if(s_PerPixelClothGloss != gloss)
+		s_VariantSerial++;
+	s_PerPixelClothGloss = gloss;
+}
+
+void AuGLSLShader::SetPerPixelHairGloss(float gloss)
+{
+	gloss = ValidGloss(gloss);
+	if(s_PerPixelHairGloss != gloss)
+		s_VariantSerial++;
+	s_PerPixelHairGloss = gloss;
+}
+
+void AuGLSLShader::SetShadows(bool on)
+{
+	if(s_Shadows != on)
+		s_VariantSerial++;
+	s_Shadows = on;
+}
+
+void AuGLSLShader::SetShadowsDebug(bool on)
+{
+	if(s_ShadowsDebug != on)
+		s_VariantSerial++;
+	s_ShadowsDebug = on;
+}
+
+void AuGLSLShader::SetShadowMaps(bool on)
+{
+	if(s_ShadowMaps != on)
+		s_VariantSerial++;
+	s_ShadowMaps = on;
+}
+
+bool AuGLSLShader::ShadowMaps()
+{
+	return s_PerPixelLighting && s_Shadows && s_ShadowMaps && s_ShadowMapsSupported;
+}
+
+void AuGLSLShader::SetShadowMapsSupported(bool supported)
+{
+	s_ShadowMapsSupported = supported;
+}
+
+void AuGLSLShader::SetShadowMapSoftness(int texels)
+{
+	texels = texels < 0 ? 0 : (texels > 2 ? 2 : texels);
+	if(s_ShadowMapSoftness != texels)
+		s_VariantSerial++;
+	s_ShadowMapSoftness = texels;
+}
+
+void AuGLSLShader::SetShadowMapSize(int texels)
+{
+	s_ShadowMapSize = texels < 512 ? 512 : (texels > 8192 ? 8192 : texels);
+}
+
+int AuGLSLShader::ShadowMapSize()
+{
+	return s_ShadowMapSize;
+}
+
+void AuGLSLShader::SetShadowMapRadiusMeters(double meters)
+{
+	if(!(meters >= 20))
+		meters = 20;
+	if(meters > 5000)
+		meters = 5000;
+	s_ShadowMapRadius = meters * 3.28083989501312;
+}
+
+double AuGLSLShader::ShadowMapRadiusFeet()
+{
+	return s_ShadowMapRadius;
+}
+
+void AuGLSLShader::SetShadowMapBias(double bias)
+{
+	if(!(bias >= 0))
+		bias = 0;
+	s_ShadowMapBias = bias > 10 ? 10 : bias;
+}
+
+double AuGLSLShader::ShadowMapBias()
+{
+	return s_ShadowMapBias;
+}
+
+void AuGLSLShader::SetShadowCasters(unsigned int families)
+{
+	s_ShadowCasters = families & ((1u << SSF_Count) - 1);
+}
+
+unsigned int AuGLSLShader::ShadowCasters()
+{
+	return s_ShadowCasters;
+}
+
+void AuGLSLShader::SetShadowSecondSun(bool on)
+{
+	s_ShadowSecondSun = on;
+}
+
+bool AuGLSLShader::ShadowSecondSun()
+{
+	return s_ShadowSecondSun;
+}
+
+void AuGLSLShader::SetShadowLights(int count)
+{
+	count = count < 0 ? 0 : (count > LIGHT_SHADOW_SLOTS ? LIGHT_SHADOW_SLOTS : count);
+	if((s_ShadowLights > 0) != (count > 0))
+		s_VariantSerial++;
+	s_ShadowLights = count;
+}
+
+int AuGLSLShader::ShadowLights()
+{
+	return s_LightShadowUnitOk ? s_ShadowLights : 0;
+}
+
+void AuGLSLShader::SetShadowCasterLimitMeters(int family, double meters)
+{
+	if(family < 0 || family >= SSF_Count)
+		return;
+	if(!(meters >= 5))
+		meters = 5;
+	if(meters > 5000)
+		meters = 5000;
+	s_ShadowCasterLimit[family] = meters * 3.28083989501312;
+}
+
+double AuGLSLShader::ShadowCasterLimitFeet(int family)
+{
+	return (family < 0 || family >= SSF_Count) ? 0 : s_ShadowCasterLimit[family];
+}
+
+bool AuGLSLShader::Shadows()
+{
+	return s_Shadows;
+}
+
+float AuGLSLShader::PerPixelSkinGloss()
+{
+	return s_PerPixelSkinGloss;
+}
+
+unsigned int AuGLSLShader::VariantSerial()
+{
+	return s_VariantSerial;
+}
+
+bool AuGLSLShader::PerPixelLighting()
+{
+	return s_PerPixelLighting;
+}
+
+AuGLSLShader::AuGLSLShader(AuOpenGLFunctions& GLf, GLenum shaderType, const QString& shaderName, unsigned int maxLights,
+		const QByteArray& extraDefines)
+{
+	if(s_DebugGLSL)
+		qDebug() << " AuGLSLShader::AuGLSLShader" << shaderName;
+	Q_ASSERT(shaderType != GL_VERTEX_SHADER || maxLights != 0);	// Vertex shader requires a non-zero maxLights.
+
+	// Locate the source code in the hash table loaded from the glsl.har file.
+	QHash<QString, QByteArray>::const_iterator psi = s_GLSLProgramSrc.find(QString("%1.glsl").arg(shaderName));
+	if(psi == s_GLSLProgramSrc.end() || (*psi).isEmpty())
+	{
+		// Abort if a program source fails to load.
+		QString title = QObject::tr("%1 Load Error").arg(shaderType == GL_VERTEX_SHADER ? "Vertex Shader" : "Fragment Shader");
+		AuGLSLErr mb(title,
+				QObject::tr("<html>Failed to load shader %1.<br>"
+					"This is a critical error. The program must abort.</html>").arg(shaderName));
+		mb.exec();
+		//exit(-1);
+		m_Shader = 0;
+		return;
+	}
+
+	// Create an OpenGL shader object.
+	m_Shader = GLf.glCreateShader(shaderType);
+
+	// Read the source code from the hash table of compressed source code.
+	QByteArray src = AuUncompress(*psi, __FILE__, __LINE__,shaderName);
+
+	// Change the version in the shader source to match our current OpenGL version.
+	// All shader source is marked as '#version 150'.
+	if(GLMajorVersion == 3 && GLMinorVersion == 0)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 130"));
+	else if(GLMajorVersion == 3 && GLMinorVersion == 1)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 140"));
+	//else if(GLMajorVersion == 3 && GLMinorVersion == 2)
+		//src.replace(QByteArray("#version 150"), QByteArray("#version 150"));
+	else if(GLMajorVersion == 3 && GLMinorVersion == 3)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 330"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 0)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 400"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 1)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 410"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 2)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 420"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 3)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 430"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 4)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 440"));
+	else if(GLMajorVersion == 4 && GLMinorVersion == 5)
+		src.replace(QByteArray("#version 150"), QByteArray("#version 450"));
+
+	if(s_PerPixelLighting)
+	{
+		int versionAt = src.indexOf("#version");
+		int lineEnd = versionAt < 0 ? -1 : src.indexOf('\n', versionAt);
+		if(lineEnd >= 0)
+		{
+			QByteArray defines("#define PER_PIXEL_LIGHTING 1\n");
+			defines += "#define PER_PIXEL_SKIN_GLOSS " + QByteArray::number((double)s_PerPixelSkinGloss, 'f', 4) + "\n";
+			defines += "#define PER_PIXEL_CLOTH_GLOSS " + QByteArray::number((double)s_PerPixelClothGloss, 'f', 4) + "\n";
+			defines += "#define PER_PIXEL_HAIR_GLOSS " + QByteArray::number((double)s_PerPixelHairGloss, 'f', 4) + "\n";
+			if(s_Shadows)
+				defines += "#define SHADOWS 1\n";
+			if(s_Shadows && s_ShadowsDebug)
+				defines += "#define SHADOWS_DEBUG 1\n";
+			if(s_Shadows && s_ShadowMaps && s_ShadowMapsSupported)
+			{
+				defines += "#define SHADOW_MAPS 1\n";
+				defines += "#define SHADOW_MAP_PCF " + QByteArray::number(s_ShadowMapSoftness) + "\n";
+				if(s_ShadowLights > 0 && s_LightShadowUnitOk)
+					defines += "#define LIGHT_SHADOW_MAPS 1\n";
+			}
+			src.insert(lineEnd + 1, defines);
+		}
+	}
+
+	if(!extraDefines.isEmpty())
+	{
+		int versionAt = src.indexOf("#version");
+		int lineEnd = versionAt < 0 ? -1 : src.indexOf('\n', versionAt);
+		if(lineEnd >= 0)
+			src.insert(lineEnd + 1, extraDefines);
+	}
+
+	// Resolve our special includes.
+	static const char* const volIncludes[11][2] =
+	{
+		{ "#VolCloudRingSide", "H_VolCloudRingAir.glsl" },
+		{ "#VolCloudRing", "H_VolCloudRing.glsl" },
+		{ "#VolCloudAir", "H_VolCloudAir.glsl" },
+		{ "#VolCloudGlobeSide", "H_VolCloudGlobeAir.glsl" },
+		{ "#VolCloudLight", "H_VolCloudLight.glsl" },
+		{ "#DitherFrag", "H_Dither.glsl" },
+		{ "#LandFrag", "H_Land.glsl" },
+		{ "#CloakFrag", "H_Cloak.glsl" },
+		{ "#PatternFrag", "H_Pattern.glsl" },
+		{ "#PatternVert", "H_PatternVert.glsl" },
+		{ "#ValueNoise", "H_Noise.glsl" }
+	};
+	for(int v=0; v<11; v++)
+		if(src.contains(volIncludes[v][0]))
+		{
+			QHash<QString, QByteArray>::const_iterator vci = s_GLSLProgramSrc.find(QString(volIncludes[v][1]));
+			if(vci != s_GLSLProgramSrc.end() && !(*vci).isEmpty())
+				src.replace(QByteArray(volIncludes[v][0]), AuUncompress(*vci, __FILE__, __LINE__, shaderName));
+		}
+	if(src.contains("#VolCloudCommon"))
+	{
+		QHash<QString, QByteArray>::const_iterator vci = s_GLSLProgramSrc.find(QString("H_VolCloud.glsl"));
+		if(vci != s_GLSLProgramSrc.end() && !(*vci).isEmpty())
+			src.replace(QByteArray("#VolCloudCommon"), AuUncompress(*vci, __FILE__, __LINE__, shaderName));
+	}
+	if(src.contains("#TerrainLook"))
+	{
+		QHash<QString, QByteArray>::const_iterator tli = s_GLSLProgramSrc.find(QString("H_TerrainLook.glsl"));
+		if(tli == s_GLSLProgramSrc.end() || (*tli).isEmpty())
+		{
+			QString title = QObject::tr("%1 Load Error").arg(shaderType == GL_VERTEX_SHADER
+					? "Vertex Shader" : "Fragment Shader");
+			AuGLSLErr mb(title,
+					QObject::tr("<html>Failed to include H_TerrainLook.glsl in shader %1.<br>"
+						"This is a critical error. The program must abort.</html>").arg(shaderName));
+			mb.exec();
+			m_Shader = 0;
+			return;
+		}
+		src.replace(QByteArray("#TerrainLook"), AuUncompress(*tli, __FILE__, __LINE__, shaderName));
+	}
+	if(src.contains("#SunLightGlobe"))
+	{
+		QHash<QString, QByteArray>::const_iterator lsi = s_GLSLProgramSrc.find(QString("H_SunLightGlobe.glsl"));
+		if(lsi == s_GLSLProgramSrc.end() || (*lsi).isEmpty())
+		{
+			// Abort if we fail to load the light code.
+			QString title = QObject::tr("%1 Load Error").arg(shaderType == GL_VERTEX_SHADER ? "Vertex Shader" : "Fragment Shader");
+			AuGLSLErr mb(title,
+					QObject::tr("<html>Failed to include H_SunLightGlobe.glsl in shader %1.<br>"
+						"This is a critical error. The program must abort.</html>").arg(shaderName));
+			mb.exec();
+			//exit(-1);
+			m_Shader = 0;
+			return;
+		}
+		QByteArray light = AuUncompress(*lsi, __FILE__, __LINE__,shaderName);
+		src.replace(QByteArray("#SunLightGlobe"), light);
+	}
+	else if(src.contains("#SunLightRingworld"))
+	{
+		QHash<QString, QByteArray>::const_iterator lsi = s_GLSLProgramSrc.find(QString("H_SunLightRingworld.glsl"));
+		if(lsi == s_GLSLProgramSrc.end() || (*lsi).isEmpty())
+		{
+			// Abort if we fail to load the light code.
+			QString title = QObject::tr("%1 Load Error").arg(shaderType == GL_VERTEX_SHADER ? "Vertex Shader" : "Fragment Shader");
+			AuGLSLErr mb(title,
+					QObject::tr("<html>Failed to include LightRingworld.glsl in shader %1.<br>"
+						"This is a critical error. The program must abort.</html>").arg(shaderName));
+			mb.exec();
+			//exit(-1);
+			m_Shader = 0;
+			return;
+		}
+		QByteArray light = AuUncompress(*lsi, __FILE__, __LINE__,shaderName);
+		src.replace(QByteArray("#SunLightRingworld"), light);
+	}
+	else if(src.contains("#SunLight"))
+	{
+		QHash<QString, QByteArray>::const_iterator lsi = s_GLSLProgramSrc.find(QString("H_SunLight.glsl"));
+		if(lsi == s_GLSLProgramSrc.end() || (*lsi).isEmpty())
+		{
+			// Abort if we fail to load the light code.
+			QString title = QObject::tr("%1 Load Error").arg(shaderType == GL_VERTEX_SHADER ? "Vertex Shader" : "Fragment Shader");
+			AuGLSLErr mb(title,
+					QObject::tr("<html>Failed to include H_SunLight.glsl in shader %1.<br>"
+						"This is a critical error. The program must abort.</html>").arg(shaderName));
+			mb.exec();
+			//exit(-1);
+			m_Shader = 0;
+			return;
+		}
+		QByteArray light = AuUncompress(*lsi, __FILE__, __LINE__,shaderName);
+		src.replace(QByteArray("#SunLight"), light);
+	}
+
+	QString maxl = QString("%1").arg(maxLights);
+	src.replace(QByteArray("MAX_LIGHTS"), maxl.toUtf8());
+
+	QString maxab = QString("%1").arg(MAX_ANIMAL_BONES);
+	src.replace(QByteArray("MAX_ANIMAL_BONES"), maxab.toUtf8());
+
+	// Load the source code into the shader object.
+	const char* srcData = src.constData();
+	GLf.glShaderSource(m_Shader, 1, &srcData, NULL);
+
+	// Compile the shader source code.
+	GLf.glCompileShader(m_Shader);
+	GLint compiled;
+	GLf.glGetShaderiv(m_Shader, GL_COMPILE_STATUS, &compiled);
+#if !defined(QT_NO_DEBUG)
+	DumpInfoLog(GLf);
+#endif
+	if(!compiled)
+	{
+		// Abort if a program fails to compile.
+		QString title = QObject::tr("%1 Compile Error").arg(shaderType == GL_VERTEX_SHADER ? "Vertex Shader" : "Fragment Shader");
+		AuGLSLErr mb(title,
+				QObject::tr("<html>Failed to compile shader %1.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%2</html>").arg(shaderName).arg(GetInfoLog(GLf)));
+		mb.exec();
+		//exit(-1);
+	}
+}
+
+QString AuGLSLShader::GetInfoLog(AuOpenGLFunctions& GLf)
+{
+	QString info;
+	GLint infologLen = 0;
+	GLf.glGetShaderiv(m_Shader, GL_INFO_LOG_LENGTH, &infologLen);
+	if(infologLen > 2)
+	{
+		GLchar* infoLog = new GLchar[infologLen];
+		if(!infoLog)
+		{
+			qWarning() << "error: AuGLSLShader::GetInfoLog Unable to allocate info log buffer" << infologLen << "chars";
+		}
+		else
+		{
+			int charsWritten = 0;
+			GLf.glGetShaderInfoLog(m_Shader, infologLen, &charsWritten, infoLog);
+			info = QString(infoLog);
+			info.replace("\n", "<br>");
+			delete [] infoLog;
+		}
+	}
+	return info;
+}
+
+void AuGLSLShader::DumpInfoLog(AuOpenGLFunctions& GLf)
+{
+	if(!s_DebugGLSL)
+		return;
+
+	GLint infologLen = 0;
+	GLf.glGetShaderiv(m_Shader, GL_INFO_LOG_LENGTH, &infologLen);
+	if(infologLen > 2)
+	{
+		GLchar* infoLog = new GLchar[infologLen];
+		if(!infoLog)
+		{
+			qWarning() << "error: AuGLSLShader::DumpInfoLog Unable to allocate info log buffer" << infologLen << "chars";
+		}
+		else
+		{
+			int charsWritten = 0;
+			GLf.glGetShaderInfoLog(m_Shader, infologLen, &charsWritten, infoLog);
+			qDebug() << "Shader Info Log, Length " << infologLen << '\n' << infoLog;
+			delete [] infoLog;
+		}
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+AuGLSLProgram::AuGLSLProgram()
+{
+	m_Program = 0;
+	m_GLf = 0;
+	m_Owner = 0;
+	m_shadowBodyCount = -1;
+	m_shadowBody = -1;
+	m_ShadowBodiesLooked = false;
+	m_ShadowBodySerial = 0;
+	m_shadowBodyLocalCount = -1;
+	m_shadowBodyLocal = -1;
+	m_ShadowBodiesLocalLooked = false;
+	m_ShadowBodiesLocalSent = -1;
+	m_sunShadowMap = -1;
+	m_sunShadowMapMatrix = -1;
+	m_sunShadowMapCascade = -1;
+	m_sunShadowMapCascadeLocal = -1;
+	m_sunShadowMapDir = -1;
+	m_sunShadowMapDir2 = -1;
+	m_sunShadowMapDir2Local = -1;
+	m_lightShadowMap = -1;
+	m_lightShadowOf = -1;
+	m_lightShadowRot = -1;
+	m_lightShadowRotLocal = -1;
+	m_lightShadowInfo = -1;
+	m_lightShadowParams = -1;
+	m_LightShadowLooked = false;
+	m_LightShadowSerial = 0;
+	m_sunShadowMapInfo = -1;
+	m_sunShadowMapMatrixLocal = -1;
+	m_sunShadowMapDirLocal = -1;
+	m_sunShadowMapInfoLocal = -1;
+	m_SunShadowMapLooked = false;
+	m_SunShadowMapSerial = 0;
+	m_SunShadowMapLocalOn = -1;
+	m_terPalette = -1;
+	m_terMean = -1;
+	m_terLook = -1;
+	m_terLook2 = -1;
+	m_terMorphAxis = -1;
+	m_terMineral = -1;
+	m_seaTint = -1;
+	m_terSea = -1;
+	m_terSeaShallow = -1;
+	m_terSeaDeep = -1;
+	m_terDry = -1;
+	m_terRing = -1;
+	m_TerrainLookLooked = false;
+	m_LandLooked = false;
+	m_ccCloak = -1;
+	m_ccEye = -1;
+	m_ccObj = -1;
+	m_ccProgram = 0;
+	m_ccSerial = 0;
+}
+
+AuGLSLProgram::~AuGLSLProgram()
+{
+	QMutexLocker lock(&s_ContentCloakAllLock);
+	if(s_ContentCloakAll)
+		for(QList<AuContentCloakState*>::const_iterator ci = s_ContentCloakAll->cbegin(); ci != s_ContentCloakAll->cend(); ci++)
+			(*ci)->program.testAndSetOrdered(this, 0);
+}
+
+
+//static
+void AuGLSLProgram::SetContentCloak(float amount, float mode, float timeSec, float cellsPerUnit,
+		const AuMatrix4x4& shipModelView, const AuMatrix4x4& projection)
+{
+	AuContentCloakState& cc = ContentCloakMine();
+	cc.on = true;
+	cc.cloak[0] = amount;
+	cc.cloak[1] = mode;
+	cc.cloak[2] = timeSec;
+	cc.cloak[3] = cellsPerUnit;
+	cc.shipMV = shipModelView;
+	cc.projection = projection;
+	cc.eye = shipModelView.Inverse();
+	cc.clip = (projection * shipModelView).Inverse();
+	cc.serial = ContentCloakNextSerial();
+	if(const AuGLSLProgram* p = cc.program.loadRelaxed())
+		p->SendContentCloakIfInUse();
+}
+
+//static
+void AuGLSLProgram::ClearContentCloak()
+{
+	AuContentCloakState* cc = t_ContentCloak;
+	if(!cc || !cc->on)
+		return;
+	cc->Off();
+	cc->serial = ContentCloakNextSerial();
+	if(const AuGLSLProgram* p = cc->program.loadRelaxed())
+		p->SendContentCloakIfInUse();
+}
+
+//static
+void AuGLSLProgram::ContentCloak(bool& on, float cloak[4], AuMatrix4x4& shipModelView, AuMatrix4x4& projection)
+{
+	const AuContentCloakState* cc = t_ContentCloak;
+	on = cc && cc->on;
+	for(int i=0; i<4; i++)
+		cloak[i] = cc ? cc->cloak[i] : 0.f;
+	shipModelView = cc ? cc->shipMV : AuMatrix4x4();
+	projection = cc ? cc->projection : AuMatrix4x4();
+}
+
+void AuGLSLProgram::SendContentCloak() const
+{
+	if(!m_Program || !m_GLf)
+		return;
+	if(m_ccProgram != m_Program)
+	{
+		m_ccProgram = m_Program;
+		m_ccCloak = m_GLf->glGetUniformLocation(m_Program, "cloak");
+		m_ccEye = m_GLf->glGetUniformLocation(m_Program, "cloakEye");
+		m_ccObj = m_GLf->glGetUniformLocation(m_Program, "cloakObj");
+		m_ccSerial = 0;
+	}
+	static const float off[4] = { 0.f, 0.f, 0.f, 0.f };
+	const AuContentCloakState* cc = t_ContentCloak;
+	unsigned int serial = cc ? cc->serial : c_ContentCloakOffSerial;
+	if(m_ccCloak < 0 || m_ccSerial == serial)
+		return;
+	m_ccSerial = serial;
+	m_GLf->glUniform4fv(m_ccCloak, 1, cc ? cc->cloak : off);
+	if(m_ccEye >= 0 && cc && cc->on)
+		SetUniformMatrix(m_GLf, m_ccEye, cc->eye);
+}
+
+void AuGLSLProgram::SendContentCloakObject(const AuMatrix4x4& pmv) const
+{
+	const AuContentCloakState* cc = t_ContentCloak;
+	if(!cc || !cc->on || m_ccProgram != m_Program || m_ccObj < 0)
+		return;
+	SetUniformMatrix(m_GLf, m_ccObj, cc->clip * pmv);
+}
+
+void AuGLSLProgram::SendContentCloakIfInUse() const
+{
+	if(!m_Program || !m_GLf)
+		return;
+	GLint inUse = 0;
+	m_GLf->glGetIntegerv(GL_CURRENT_PROGRAM, &inUse);
+	if((GLuint)inUse == m_Program)
+		SendContentCloak();
+}
+
+void AuGLSLProgram::Select()
+{
+	m_GLf->glUseProgram(m_Program);	// Select this shader program.
+	if(AuRenderCounters::s_On)
+		AuRenderCounters::NameProgram(this, Name());
+	if(!m_LandLooked)
+	{
+		m_LandLooked = true;
+		GLuint block = m_GLf->glGetUniformBlockIndex(m_Program, "LandBlock");
+		if(block != GL_INVALID_INDEX)
+		{
+			m_GLf->glUniformBlockBinding(m_Program, block, 7);
+			if(!s_LandBuffer)
+			{
+				const float nothing[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+				AuGLSLLandData(*m_GLf, nothing);
+			}
+		}
+	}
+	SendShadowBodies();
+	SendSunShadowMap();
+	SendLightShadowMaps();
+	SendTerrainLookDefault();
+	ContentCloakMine().program.storeRelaxed(this);
+	SendContentCloak();
+}
+
+void AuGLSLProgram::SendTerrainLookDefault()
+{
+	if(!m_TerrainLookLooked)
+	{
+		m_terPalette = m_GLf->glGetUniformLocation(m_Program, "terPalette");
+		m_terMean = m_GLf->glGetUniformLocation(m_Program, "terMean");
+		m_terLook = m_GLf->glGetUniformLocation(m_Program, "terLook");
+		m_terLook2 = m_GLf->glGetUniformLocation(m_Program, "terLook2");
+		m_terMorphAxis = m_GLf->glGetUniformLocation(m_Program, "terMorphAxis");
+		m_terMineral = m_GLf->glGetUniformLocation(m_Program, "terMineral");
+		m_seaTint = m_GLf->glGetUniformLocation(m_Program, "seaTint");
+		m_terSea = m_GLf->glGetUniformLocation(m_Program, "terSea");
+		m_terSeaShallow = m_GLf->glGetUniformLocation(m_Program, "terSeaShallow");
+		m_terSeaDeep = m_GLf->glGetUniformLocation(m_Program, "terSeaDeep");
+		m_terDry = m_GLf->glGetUniformLocation(m_Program, "terDry");
+		m_terRing = m_GLf->glGetUniformLocation(m_Program, "terRing");
+		m_TerrainLookLooked = true;
+	}
+	if(m_terLook >= 0)
+		SetTerrainLook(AuTerrainLook());
+	SetTerrainMorph(AuPoint(), 0.f, 0.f);
+	const float noTint[4] = { 0.f, 0.f, 0.f, 0.f };
+	SetSeaTint(noTint);
+}
+
+void AuGLSLProgram::SetTerrainMorph(const AuPoint& axis, float range, float mineral)
+{
+	if(!m_TerrainLookLooked)
+		return;
+	if(m_terMorphAxis >= 0)
+		m_GLf->glUniform4f(m_terMorphAxis, (float)axis.x, (float)axis.y, (float)axis.z, range);
+	if(m_terMineral >= 0)
+		m_GLf->glUniform1f(m_terMineral, mineral);
+}
+
+void AuGLSLProgram::SetSeaTint(const float tint[4])
+{
+	if(m_TerrainLookLooked && m_seaTint >= 0)
+		m_GLf->glUniform4fv(m_seaTint, 1, tint);
+}
+
+void AuGLSLProgram::SetTerrainLook(const AuTerrainLook& look)
+{
+	if(!m_TerrainLookLooked || m_terLook < 0)
+		return;
+	if(m_terPalette >= 0)
+		m_GLf->glUniform3fv(m_terPalette, 5, &look.palette[0][0]);
+	if(m_terMean >= 0)
+		m_GLf->glUniform3fv(m_terMean, 5, &look.mean[0][0]);
+	m_GLf->glUniform4fv(m_terLook, 1, look.look);
+	if(m_terLook2 >= 0)
+		m_GLf->glUniform4fv(m_terLook2, 1, look.look2);
+	if(m_terSea >= 0)
+		m_GLf->glUniform4fv(m_terSea, 1, look.sea);
+	if(m_terSeaShallow >= 0)
+		m_GLf->glUniform3fv(m_terSeaShallow, 1, look.seaShallow);
+	if(m_terSeaDeep >= 0)
+		m_GLf->glUniform3fv(m_terSeaDeep, 1, look.seaDeep);
+	if(m_terDry >= 0)
+		m_GLf->glUniform1f(m_terDry, look.dry);
+	if(m_terRing >= 0)
+		m_GLf->glUniform1f(m_terRing, look.ring);
+}
+
+void AuGLSLProgram::SendSunShadowMap()
+{
+	if(!m_SunShadowMapLooked)
+	{
+		m_sunShadowMap = m_GLf->glGetUniformLocation(m_Program, "sunShadowMap");
+		m_sunShadowMapMatrix = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapMatrix");
+		m_sunShadowMapCascade = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapCascade");
+		m_sunShadowMapCascadeLocal = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapCascadeLocal");
+		m_sunShadowMapDir = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapDir");
+		m_sunShadowMapDir2 = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapDir2");
+		m_sunShadowMapDir2Local = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapDir2Local");
+		m_sunShadowMapInfo = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapInfo");
+		m_sunShadowMapMatrixLocal = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapMatrixLocal");
+		m_sunShadowMapDirLocal = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapDirLocal");
+		m_sunShadowMapInfoLocal = m_GLf->glGetUniformLocation(m_Program, "sunShadowMapInfoLocal");
+		if(m_sunShadowMap >= 0)
+			m_GLf->glUniform1i(m_sunShadowMap, SUN_SHADOW_MAP_UNIT);
+		m_SunShadowMapLooked = true;
+	}
+	if(!m_Owner || m_sunShadowMapInfo < 0 || m_SunShadowMapSerial == m_Owner->SunShadowMapSerial())
+		return;
+	m_SunShadowMapSerial = m_Owner->SunShadowMapSerial();
+
+	if(!m_Owner->SunShadowMapOn())
+	{
+		m_GLf->glUniform4f(m_sunShadowMapInfo, 0, 0, 0, 0);
+		return;
+	}
+	const AuSunShadowCascades& cascades = m_Owner->SunShadowMapCascades();
+	const AuSunShadowCascades& cascades2 = m_Owner->SunShadowMapCascades2();
+	int all = SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS;
+	GLfloat mf[16*SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS];
+	GLfloat cf[4*SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS];
+	for(int i=0; i<16*all; i++)
+		mf[i] = 0;
+	for(int i=0; i<4*all; i++)
+		cf[i] = 0;
+	for(int sun=0; sun<SUN_SHADOW_SUNS; sun++)
+	{
+		const AuSunShadowCascades& of = sun ? cascades2 : cascades;
+		for(int k=0; k<of.m_Count; k++)
+		{
+			const AuSunShadowFit& fit = of.m_Fit[k];
+			int at = sun*SUN_SHADOW_CASCADES + k;
+			for(int i=0; i<16; i++)
+				mf[16*at + i] = (GLfloat)fit.m_EyeToTex[i];
+			cf[4*at] = (GLfloat)fit.m_TexelWorld;
+			cf[4*at + 1] = (GLfloat)fit.m_DepthBias;
+		}
+	}
+	const AuSunShadowFit& fit0 = cascades.m_Fit[0];
+	m_GLf->glUniformMatrix4fv(m_sunShadowMapMatrix, all, GL_FALSE, mf);
+	m_GLf->glUniform4fv(m_sunShadowMapCascade, all, cf);
+	m_GLf->glUniform3f(m_sunShadowMapDir, (GLfloat)fit0.m_Dir[0], (GLfloat)fit0.m_Dir[1], (GLfloat)fit0.m_Dir[2]);
+	if(m_sunShadowMapDir2 >= 0)
+	{
+		if(cascades2.m_Count > 0)
+		{
+			const AuSunShadowFit& fit2 = cascades2.m_Fit[0];
+			m_GLf->glUniform3f(m_sunShadowMapDir2, (GLfloat)fit2.m_Dir[0], (GLfloat)fit2.m_Dir[1], (GLfloat)fit2.m_Dir[2]);
+		}
+		else
+			m_GLf->glUniform3f(m_sunShadowMapDir2, 0, 0, 0);
+	}
+	m_GLf->glUniform4f(m_sunShadowMapInfo, (GLfloat)cascades.m_Count, (GLfloat)fit0.m_TexelUV, (GLfloat)cascades2.m_Count, 0);
+}
+
+void AuGLSLProgram::SendSunShadowMapLocal(const AuMatrix4x4& model)
+{
+	if(!m_Owner || !m_SunShadowMapLooked || m_sunShadowMapInfoLocal < 0)
+		return;
+	if(!m_Owner->SunShadowMapOn())
+	{
+		if(m_SunShadowMapLocalOn != 0)
+			m_GLf->glUniform4f(m_sunShadowMapInfoLocal, 0, 0, 0, 0);
+		m_SunShadowMapLocalOn = 0;
+		return;
+	}
+	const AuSunShadowCascades& cascades = m_Owner->SunShadowMapCascades();
+	const AuSunShadowCascades& cascades2 = m_Owner->SunShadowMapCascades2();
+	int all = SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS;
+	double localToTex[16], dirs[SUN_SHADOW_SUNS][3] = { { 0, 0, 1 }, { 0, 0, 0 } }, scale = 1;
+	GLfloat mf[16*SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS];
+	GLfloat cf[4*SUN_SHADOW_CASCADES*SUN_SHADOW_SUNS];
+	for(int i=0; i<16*all; i++)
+		mf[i] = 0;
+	for(int i=0; i<4*all; i++)
+		cf[i] = 0;
+	for(int sun=0; sun<SUN_SHADOW_SUNS; sun++)
+	{
+		const AuSunShadowCascades& of = sun ? cascades2 : cascades;
+		for(int k=0; k<of.m_Count; k++)
+		{
+			const AuSunShadowFit& fit = of.m_Fit[k];
+			int at = sun*SUN_SHADOW_CASCADES + k;
+			AuSunShadowFitLocal(fit, model.GLMatrix(), localToTex, dirs[sun], scale);
+			for(int i=0; i<16; i++)
+				mf[16*at + i] = (GLfloat)localToTex[i];
+			cf[4*at] = (GLfloat)(fit.m_TexelWorld/scale);
+			cf[4*at + 1] = (GLfloat)fit.m_DepthBias;
+		}
+	}
+	m_GLf->glUniformMatrix4fv(m_sunShadowMapMatrixLocal, all, GL_FALSE, mf);
+	m_GLf->glUniform4fv(m_sunShadowMapCascadeLocal, all, cf);
+	m_GLf->glUniform3f(m_sunShadowMapDirLocal, (GLfloat)dirs[0][0], (GLfloat)dirs[0][1], (GLfloat)dirs[0][2]);
+	if(m_sunShadowMapDir2Local >= 0)
+		m_GLf->glUniform3f(m_sunShadowMapDir2Local, (GLfloat)dirs[1][0], (GLfloat)dirs[1][1], (GLfloat)dirs[1][2]);
+	m_GLf->glUniform4f(m_sunShadowMapInfoLocal, (GLfloat)cascades.m_Count, (GLfloat)cascades.m_Fit[0].m_TexelUV,
+			(GLfloat)cascades2.m_Count, 0);
+	m_SunShadowMapLocalOn = 1;
+}
+
+void AuGLSLProgram::SendLightShadowMaps()
+{
+	if(!m_LightShadowLooked)
+	{
+		m_lightShadowMap = m_GLf->glGetUniformLocation(m_Program, "lightShadowMap");
+		m_lightShadowOf = m_GLf->glGetUniformLocation(m_Program, "lightShadowOf");
+		m_lightShadowRot = m_GLf->glGetUniformLocation(m_Program, "lightShadowRot");
+		m_lightShadowRotLocal = m_GLf->glGetUniformLocation(m_Program, "lightShadowRotLocal");
+		m_lightShadowInfo = m_GLf->glGetUniformLocation(m_Program, "lightShadowInfo");
+		m_lightShadowParams = m_GLf->glGetUniformLocation(m_Program, "lightShadowParams");
+		if(m_lightShadowMap >= 0)
+			m_GLf->glUniform1i(m_lightShadowMap, LIGHT_SHADOW_MAP_UNIT);
+		m_LightShadowLooked = true;
+	}
+	if(!m_Owner || m_lightShadowParams < 0 || m_LightShadowSerial == m_Owner->LightShadowSerial())
+		return;
+	m_LightShadowSerial = m_Owner->LightShadowSerial();
+
+	const AuLightShadowMaps& maps = m_Owner->LightShadowMaps();
+	if(maps.m_Count < 1 || maps.m_Size < 1)
+	{
+		m_GLf->glUniform4f(m_lightShadowParams, 0, 0, 0, 0);
+		return;
+	}
+	GLfloat of[MAX_POINT_LIGHTS];
+	int lights = MIN((int)m_Owner->MaxLights(), MAX_POINT_LIGHTS);
+	for(int l=0; l<lights; l++)
+		of[l] = -1;
+	GLfloat info[4*LIGHT_SHADOW_SLOTS];
+	GLfloat rot[9*LIGHT_SHADOW_SLOTS];
+	for(int s=0; s<maps.m_Count; s++)
+	{
+		const AuLightShadowSlot& slot = maps.m_Slot[s];
+		if(slot.m_Light >= 0 && slot.m_Light < lights)
+			of[slot.m_Light] = (GLfloat)s;
+		info[4*s] = (GLfloat)(LIGHT_SHADOW_FACES*s);
+		info[4*s + 1] = slot.m_ForwardOnly ? 1.f : 0.f;
+		info[4*s + 2] = (GLfloat)slot.m_Near;
+		info[4*s + 3] = (GLfloat)slot.m_Far;
+		for(int row=0; row<3; row++)
+			for(int col=0; col<3; col++)
+				rot[9*s + col*3 + row] = (GLfloat)slot.m_Rot[row*3 + col];
+	}
+	if(m_lightShadowOf >= 0 && lights > 0)
+		m_GLf->glUniform1fv(m_lightShadowOf, lights, of);
+	if(m_lightShadowInfo >= 0)
+		m_GLf->glUniform4fv(m_lightShadowInfo, maps.m_Count, info);
+	if(m_lightShadowRot >= 0)
+		m_GLf->glUniformMatrix3fv(m_lightShadowRot, maps.m_Count, GL_FALSE, rot);
+	m_GLf->glUniform4f(m_lightShadowParams, (GLfloat)maps.m_Count, (GLfloat)(2*LIGHT_SHADOW_FACE_TAN/maps.m_Size),
+			1.f/maps.m_Size, (GLfloat)LIGHT_SHADOW_FACE_TAN);
+}
+
+void AuGLSLProgram::SendLightShadowMapsLocal(const AuMatrix4x4& model)
+{
+	if(!m_Owner || !m_LightShadowLooked || m_lightShadowRotLocal < 0)
+		return;
+	const AuLightShadowMaps& maps = m_Owner->LightShadowMaps();
+	if(maps.m_Count < 1)
+		return;
+	const double* g = model.GLMatrix();
+	GLfloat rot[9*LIGHT_SHADOW_SLOTS];
+	for(int s=0; s<maps.m_Count; s++)
+	{
+		const AuLightShadowSlot& slot = maps.m_Slot[s];
+		for(int row=0; row<3; row++)
+			for(int col=0; col<3; col++)
+				rot[9*s + col*3 + row] = (GLfloat)(slot.m_Rot[row*3]*g[col*4] + slot.m_Rot[row*3 + 1]*g[col*4 + 1] +
+						slot.m_Rot[row*3 + 2]*g[col*4 + 2]);
+	}
+	m_GLf->glUniformMatrix3fv(m_lightShadowRotLocal, maps.m_Count, GL_FALSE, rot);
+}
+
+void AuGLSLProgram::SendShadowBodies()
+{
+	if(!m_Owner || m_ShadowBodySerial == m_Owner->ShadowBodySerial())
+		return;
+	m_ShadowBodySerial = m_Owner->ShadowBodySerial();
+
+	if(!m_ShadowBodiesLooked)
+	{
+		m_shadowBodyCount = m_GLf->glGetUniformLocation(m_Program, "shadowBodyCount");
+		m_shadowBody = m_GLf->glGetUniformLocation(m_Program, "shadowBody");
+		m_ShadowBodiesLooked = true;
+	}
+	if(m_shadowBodyCount < 0)
+		return;
+
+	int count = m_shadowBody < 0 ? 0 : m_Owner->ShadowBodyCount();
+	m_GLf->glUniform1i(m_shadowBodyCount, count);
+	if(count > 0)
+		m_GLf->glUniform4fv(m_shadowBody, count, m_Owner->ShadowBodies());
+}
+
+void AuGLSLProgram::SetShadowBodiesLocal(const AuMatrix4x4& model)
+{
+	if(!m_Owner)
+		return;
+	SendSunShadowMapLocal(model);
+	SendLightShadowMapsLocal(model);
+	if(!m_ShadowBodiesLocalLooked)
+	{
+		m_shadowBodyLocalCount = m_GLf->glGetUniformLocation(m_Program, "shadowBodyLocalCount");
+		m_shadowBodyLocal = m_GLf->glGetUniformLocation(m_Program, "shadowBodyLocal");
+		m_ShadowBodiesLocalLooked = true;
+	}
+	if(m_shadowBodyLocalCount < 0 || m_shadowBodyLocal < 0)
+		return;
+
+	const float* eye = m_Owner->ShadowBodies();
+	GLfloat local[4*MAX_SHADOW_BODIES];
+	int count = 0;
+	for(int b=0; b<m_Owner->ShadowBodyCount(); b++)
+	{
+		AuPoint center = model.UnProject(eye[4*b], eye[4*b+1], eye[4*b+2]);
+		double radius = eye[4*b+3];
+		if(center.Length() < radius*.5)
+			continue;
+		local[4*count] = (GLfloat)center.x;
+		local[4*count+1] = (GLfloat)center.y;
+		local[4*count+2] = (GLfloat)center.z;
+		local[4*count+3] = (GLfloat)radius;
+		count++;
+	}
+	if(count == 0 && m_ShadowBodiesLocalSent == 0)
+		return;
+	m_GLf->glUniform1i(m_shadowBodyLocalCount, count);
+	if(count > 0)
+		m_GLf->glUniform4fv(m_shadowBodyLocal, count, local);
+	m_ShadowBodiesLocalSent = count;
+}
+
+void AuGLSLProgram::DeleteProgram()
+{
+	if(m_Program && m_GLf)
+		m_GLf->glDeleteProgram(m_Program);
+	m_Program = 0;
+}
+
+void AuGLSLProgram::Deselect()
+{
+	m_GLf->glUseProgram(0);
+	if(AuRenderCounters::s_On)
+		AuRenderCounters::NameProgram(0, 0);
+	if(t_ContentCloak)
+		t_ContentCloak->program.testAndSetRelaxed(this, 0);
+	OutputGLError("AuGLSLProgram::Deselect");
+}
+
+GLint AuGLSLProgram::GetAttribLoc(const QString& attrib) const
+{
+	GLint loc = m_GLf->glGetAttribLocation(m_Program, attrib.toLocal8Bit());
+#if !defined(QT_NO_DEBUG)
+	if(loc == -1)
+		qWarning() << "error: AuGLSLProgram::GetAttribLoc No such attrib" << attrib;
+#endif
+	return loc;
+}
+
+GLint AuGLSLProgram::GetUniformLoc(const QString& uniform) const
+{
+	GLint loc = m_GLf->glGetUniformLocation(m_Program, uniform.toLocal8Bit());
+#if !defined(QT_NO_DEBUG)
+	if(loc == -1)
+		qWarning() << "error: AuGLSLProgram::GetUniformLoc No such uniform" << uniform;
+#endif
+	return loc;
+}
+
+QString AuGLSLProgram::GetProgramInfoLog() const
+{
+	QString info;
+	GLint infologLen = 0;
+	m_GLf->glGetProgramiv(m_Program, GL_INFO_LOG_LENGTH, &infologLen);
+	if(infologLen > 2)
+	{
+		GLchar* infoLog = new GLchar[infologLen];
+		if(!infoLog)
+		{
+			qWarning() << "error: AuGLSLProgram::GetProgramInfoLog Unable to allocate info log buffer" << infologLen << "chars";
+		}
+		else
+		{
+			int charsWritten = 0;
+			m_GLf->glGetProgramInfoLog(m_Program, infologLen, &charsWritten, infoLog);
+			info = QString(infoLog);
+			info.replace("\n", "<br>");
+			delete [] infoLog;
+		}
+	}
+	return info;
+}
+
+void AuGLSLProgram::DumpProgramInfoLog() const
+{
+	if(!s_DebugGLSL)
+		return;
+
+	GLint infologLen = 0;
+	m_GLf->glGetProgramiv(m_Program, GL_INFO_LOG_LENGTH, &infologLen);
+	if(infologLen > 2)
+	{
+		GLchar* infoLog = new GLchar[infologLen];
+		if(!infoLog)
+		{
+			qWarning() << "error: AuGLSLProgram::DumpProgramInfoLog Unable to allocate info log buffer" << infologLen << "chars";
+		}
+		else
+		{
+			int charsWritten = 0;
+			m_GLf->glGetProgramInfoLog(m_Program, infologLen, &charsWritten, infoLog);
+			qDebug() << "Program Info Log, Length" << infologLen << '\n' << infoLog;
+			delete [] infoLog;
+		}
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLColor::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLColor::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Color.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Color.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "color");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Color"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLLine::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLLine::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Line.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Line.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Line"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLLineFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLLineFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "LineFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "LineFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("LineFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogParm = GetUniformLoc("fogParm");
+	m_pmv = GetUniformLoc("pmv");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearStar::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearStar::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearStar.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearStar.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearStar"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_opacity = GetUniformLoc("opacity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarStar::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarStar::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarStar.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarStar.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarStar"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_size = GetUniformLoc("size");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGalaxyStar::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGalaxyStar::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GalaxyStar.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "GalaxyStar.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GalaxyStar"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_intenDist = GetUniformLoc("intenDist");
+	m_intenRanges = GetUniformLoc("intenRanges");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_size = GetUniformLoc("size");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGalaxyCloud::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGalaxyCloud::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GalaxyCloud.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "GalaxyCloud.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GalaxyCloud"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNebula::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNebula::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Nebula.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Nebula.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 2, "color");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Nebula"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSkyBox::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSkyBox::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "SkyBox.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "SkyBox.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("SkyBox"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+}
+
+void AuGLSLSkyBox::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearGlobe.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearGlobeFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearGlobeFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearGlobeFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearGlobeFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearGlobeFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearRingworldFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearRingworldFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearRingworldFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearRingworldFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearRingworldFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearGlobeLava::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearGlobeLava::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearGlobeLava.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearGlobeLava.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearGlobeLava"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearGlobeLavaFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearGlobeLavaFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearGlobeLavaFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearGlobeLavaFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearGlobeLavaFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearRingworldGlow::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearRingworldGlow::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearRingworldGlow.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearRingworldGlow.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearRingworldGlow"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLNearRingworldGlowFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLNearRingworldGlowFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "NearRingworldGlowFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "NearRingworldGlowFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("NearRingworldGlowFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Globe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("Globe.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoordAlt");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Globe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	//m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	//m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGlobeFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGlobeFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GlobeFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("GlobeFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoordAltVeg");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GlobeFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("RingworldFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoordAltVeg");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGlobeLit::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGlobeLit::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GlobeLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("GlobeLit.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAlt");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GlobeLit"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_clipCos = GetUniformLoc("clipCos");
+	m_clipUp = GetUniformLoc("clipUp");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGlobeLitFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGlobeLitFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GlobeLitFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("GlobeLitFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAltVeg");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GlobeLitFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_clipCos = GetUniformLoc("clipCos");
+	m_clipUp = GetUniformLoc("clipUp");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldLitFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldLitFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldLitFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("RingworldLitFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAltVeg");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldLitFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_clipCenter = GetUniformLoc("clipCenter");
+	m_clipDist = GetUniformLoc("clipDist");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLTerrainLit::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLTerrainLit::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "TerrainLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("TerrainLit.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAltVeg");
+	m_GLf->glBindAttribLocation(m_Program, 3, "paveCity");
+	m_GLf->glBindAttribLocation(m_Program, 4, "terMorph");
+	m_GLf->glBindAttribLocation(m_Program, 5, "terTint");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("TerrainLit"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+
+	for(int pave=0; pave<7; pave++)
+		m_texPavement[pave] = GetUniformLoc(QString("texPavement[%1]").arg(pave));
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_cityAmbient = GetUniformLoc("light.cityAmbient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLTerrainLit::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldLookup);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldNoise);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSnow);
+	texUnit++;
+
+	for(int ter=0; ter<5; ter++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTerrain[ter]);
+		texUnit++;
+	}
+
+	for(int pave=0; pave<7; pave++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldPavement[pave]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLTerrainLitFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLTerrainLitFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "TerrainLitFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("TerrainLitFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAltVeg");
+	m_GLf->glBindAttribLocation(m_Program, 3, "paveCity");
+	m_GLf->glBindAttribLocation(m_Program, 4, "terMorph");
+	m_GLf->glBindAttribLocation(m_Program, 5, "terTint");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("TerrainLitFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int pave=0; pave<7; pave++)
+		m_texPavement[pave] = GetUniformLoc(QString("texPavement[%1]").arg(pave));
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_cityAmbient = GetUniformLoc("light.cityAmbient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLTerrainLitFlora::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldLookup);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldNoise);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSnow);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldGrass);
+	texUnit++;
+
+	for(int ter=0; ter<5; ter++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTerrain[ter]);
+		texUnit++;
+	}
+
+	for(int pave=0; pave<7; pave++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldPavement[pave]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldTerrainLitFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldTerrainLitFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldTerrainLitFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("RingworldTerrainLitFlora.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAltVeg");
+	m_GLf->glBindAttribLocation(m_Program, 3, "paveCity");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldTerrainLitFlora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_altNoiseFactor = GetUniformLoc("altNoiseFactor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texLookup = GetUniformLoc("texLookup");
+	m_texNoise = GetUniformLoc("texNoise");
+	m_texSnow = GetUniformLoc("texSnow");
+	m_texGrass = GetUniformLoc("texGrass");
+
+	for(int pave=0; pave<7; pave++)
+		m_texPavement[pave] = GetUniformLoc(QString("texPavement[%1]").arg(pave));
+
+	for(int ter=0; ter<5; ter++)
+		m_texTerrain[ter] = GetUniformLoc(QString("texTerrain[%1]").arg(ter));
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_cityAmbient = GetUniformLoc("light.cityAmbient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLRingworldTerrainLitFlora::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldLookup);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldNoise);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSnow);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldGrass);
+	texUnit++;
+
+	for(int ter=0; ter<5; ter++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTerrain[ter]);
+		texUnit++;
+	}
+
+	for(int pave=0; pave<7; pave++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldPavement[pave]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWater::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWater::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Water.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Water.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 2, "tangent");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Water"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_clipCos = GetUniformLoc("clipCos");
+	m_clipUp = GetUniformLoc("clipUp");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texBump = GetUniformLoc("texBump");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWater::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 3, "tangent");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_clipCenter = GetUniformLoc("clipCenter");
+	m_clipDist = GetUniformLoc("clipDist");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texBump = GetUniformLoc("texBump");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterRingworld::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterNoBump::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterNoBump::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterNoBump.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterNoBump.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterNoBump"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_clipCos = GetUniformLoc("clipCos");
+	m_clipUp = GetUniformLoc("clipUp");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterNoBump::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterRingworldNoBump::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterRingworldNoBump::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterRingworldNoBump.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterRingworldNoBump.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterRingworldNoBump"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_clipCenter = GetUniformLoc("clipCenter");
+	m_clipDist = GetUniformLoc("clipDist");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterRingworldNoBump::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterNoHole::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterNoHole::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterNoHole.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterNoHole.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 2, "tangent");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterNoHole"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texBump = GetUniformLoc("texBump");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterNoHole::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterRingworldNoHole::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterRingworldNoHole::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterRingworldNoHole.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterRingworldNoHole.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 3, "tangent");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterRingworldNoHole"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texBump = GetUniformLoc("texBump");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterRingworldNoHole::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterNoBumpNoHole::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterNoBumpNoHole::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterNoBumpNoHole.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterNoBumpNoHole.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterNoBumpNoHole"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterNoBumpNoHole::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLWaterRingworldNoBumpNoHole::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWaterRingworldNoBumpNoHole::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WaterRingworldNoBumpNoHole.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WaterRingworldNoBumpNoHole.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WaterRingworldNoBumpNoHole"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_opacity = GetUniformLoc("opacity");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLWaterRingworldNoBumpNoHole::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLLava::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLLava::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Lava.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Lava.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+	m_GLf->glBindAttribLocation(m_Program, 2, "tangent");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Lava"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texBump = GetUniformLoc("texBump");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLLava::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAtmosphere::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAtmosphere::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Atmosphere.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Atmosphere.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Atmosphere"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmAlpha = GetUniformLoc("atmAlpha");
+	m_atmColor = GetUniformLoc("atmColor");
+	m_atmRadius = GetUniformLoc("atmRadius");
+	m_pmv = GetUniformLoc("pmv");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAurora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAurora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Aurora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Aurora.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Aurora"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_atmRadius = GetUniformLoc("atmRadius");
+	m_auroraColor = GetUniformLoc("auroraColor");
+	m_auroraTime = GetUniformLoc("auroraTime");
+	m_pmv = GetUniformLoc("pmv");
+	m_sunDir = GetUniformLoc("sunDir");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+void AuGLSLAtmosphereRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAtmosphereRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AtmosphereRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AtmosphereRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AtmosphereRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmAlpha = GetUniformLoc("atmAlpha");
+	m_atmAltMSL = GetUniformLoc("atmAltMSL");
+	m_atmColor = GetUniformLoc("atmColor");
+	m_pmv = GetUniformLoc("pmv");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLCloud::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLCloud::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Cloud.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Cloud.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Cloud"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_cloudColor = GetUniformLoc("cloudColor");
+	m_cloudLayerRadius = GetUniformLoc("cloudLayerRadius");
+	m_cloudLiftMax = GetUniformLoc("cloudLiftMax");
+	m_cloudSunset = GetUniformLoc("cloudSunset");
+	m_maxWx = GetUniformLoc("maxWx");
+	m_minWx = GetUniformLoc("minWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texWx = GetUniformLoc("texWx");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunSunsetColor[sun] = GetUniformLoc(QString("light.sun%1.sunsetColor").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLCloudRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLCloudRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "CloudRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "CloudRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("CloudRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_cloudColor = GetUniformLoc("cloudColor");
+	m_cloudLayerRadius = GetUniformLoc("cloudLayerRadius");
+	m_cloudLiftMax = GetUniformLoc("cloudLiftMax");
+	//m_cloudSunset = GetUniformLoc("cloudSunset");
+	m_maxWx = GetUniformLoc("maxWx");
+	m_minWx = GetUniformLoc("minWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texWx = GetUniformLoc("texWx");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarGlobe.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_atmosphereRadius = GetUniformLoc("atmosphereRadius");
+	m_lowMaxWx = GetUniformLoc("lowMaxWx");
+	m_lowMinWx = GetUniformLoc("lowMinWx");
+	m_lowTexWx = GetUniformLoc("lowTexWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarGlobeLit::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarGlobeLit::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarGlobeLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarGlobeLit.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarGlobeLit"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_atmosphereRadius = GetUniformLoc("atmosphereRadius");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarGlobeLitClouds::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarGlobeLitClouds::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarGlobeLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarGlobeLitClouds.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarGlobeLitClouds"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_atmosphereRadius = GetUniformLoc("atmosphereRadius");
+	m_lowMaxWx = GetUniformLoc("lowMaxWx");
+	m_lowMinWx = GetUniformLoc("lowMinWx");
+	m_lowTexWx = GetUniformLoc("lowTexWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarGlobeLitLava::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarGlobeLitLava::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarGlobeLitLava.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarGlobeLitLava.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarGlobeLitLava"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_atmosphereRadius = GetUniformLoc("atmosphereRadius");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarGlobeLitLavaClouds::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarGlobeLitLavaClouds::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarGlobeLitLava.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarGlobeLitLavaClouds.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarGlobeLitLavaClouds"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_atmosphereRadius = GetUniformLoc("atmosphereRadius");
+	m_lowMaxWx = GetUniformLoc("lowMaxWx");
+	m_lowMinWx = GetUniformLoc("lowMinWx");
+	m_lowTexWx = GetUniformLoc("lowTexWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarRingworldLit::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarRingworldLit::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarRingworldLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarRingworldLit.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarRingworldLit"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFarRingworldLitClouds::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFarRingworldLitClouds::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FarRingworldLit.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FarRingworldLitClouds.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FarRingworldLitClouds"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmosphereColor = GetUniformLoc("atmosphereColor");
+	m_lowMaxWx = GetUniformLoc("lowMaxWx");
+	m_lowMinWx = GetUniformLoc("lowMinWx");
+	m_lowTexWx = GetUniformLoc("lowTexWx");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_texPlanet = GetUniformLoc("texPlanet");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Flora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Flora.f", opt.MaxLights(),
+			m_ShadePass ? QByteArray("#define FLORA_SHADE_PASS 1\n") : QByteArray());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordMovement");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Flora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_plantM = GetUniformLoc("plantM");
+	m_tex = GetUniformLoc("tex");
+	m_vForce = GetUniformLoc("vForce");
+	m_instanced = GetUniformLoc("instanced");
+	m_instanceBase = GetUniformLoc("instanceBase");
+	m_instances = GetUniformLoc("instances");
+	m_vForces = GetUniformLoc("vForces");
+	m_GLf->glUniform1i(m_instances, InstanceUnit);
+	m_GLf->glUniform1i(m_instanced, 0);
+	m_depthPass = m_ShadePass ? -1 : GetUniformLoc("depthPass");
+	if(m_depthPass >= 0)
+		m_GLf->glUniform1i(m_depthPass, 0);
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLFlora::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFloraRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFloraRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FloraRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "FloraRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordMovement");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FloraRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_plantM = GetUniformLoc("plantM");
+	m_tex = GetUniformLoc("tex");
+	m_vForce = GetUniformLoc("vForce");
+	m_instanced = GetUniformLoc("instanced");
+	m_instanceBase = GetUniformLoc("instanceBase");
+	m_instances = GetUniformLoc("instances");
+	m_vForces = GetUniformLoc("vForces");
+	m_GLf->glUniform1i(m_instances, InstanceUnit);
+	m_GLf->glUniform1i(m_instanced, 0);
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLFloraRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAquaticFlora::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAquaticFlora::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AquaticFlora.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AquaticFlora.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordMovement");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Flora"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_plantM = GetUniformLoc("plantM");
+	m_tex = GetUniformLoc("tex");
+	m_vForce = GetUniformLoc("vForce");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAquaticFlora::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAquaticFloraRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAquaticFloraRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AquaticFloraRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AquaticFloraRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordMovement");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FloraRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_plantM = GetUniformLoc("plantM");
+	m_tex = GetUniformLoc("tex");
+	m_vForce = GetUniformLoc("vForce");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAquaticFloraRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRock::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRock::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Rock.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Rock.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Rock"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_rockM = GetUniformLoc("rockM");
+	m_instanced = GetUniformLoc("instanced");
+	m_instanceBase = GetUniformLoc("instanceBase");
+	m_instances = GetUniformLoc("instances");
+	m_GLf->glUniform1i(m_instances, InstanceUnit);
+	m_GLf->glUniform1i(m_instanced, 0);
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLRock::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRockRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRockRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RockRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RockRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RockRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_rockM = GetUniformLoc("rockM");
+	m_instanced = GetUniformLoc("instanced");
+	m_instanceBase = GetUniformLoc("instanceBase");
+	m_instances = GetUniformLoc("instances");
+	m_GLf->glUniform1i(m_instances, InstanceUnit);
+	m_GLf->glUniform1i(m_instanced, 0);
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLRockRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSpriteActualSize::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSpriteActualSize::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "SpriteActualSize.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "SpriteActualSize.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("SpriteActualSize"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSpriteSize::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSpriteSize::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "SpriteSize.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "SpriteSize.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("SpriteSize"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+	m_size = GetUniformLoc("size");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSpriteSizeColor::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSpriteSizeColor::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "SpriteSizeColor.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "SpriteSizeColor.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "color");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("SpriteSizeColor"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLFlag::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFlag::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Flag.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Flag.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordWave");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Flag"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texFlag = GetUniformLoc("texFlag");
+	m_wind = GetUniformLoc("wind");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLFlag::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldFlag::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldFlag::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldFlag.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RingworldFlag.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordWave");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldFlag"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texFlag = GetUniformLoc("texFlag");
+	m_wind = GetUniformLoc("wind");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLRingworldFlag::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLShadowSquare::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLShadowSquare::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ShadowSquare.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ShadowSquare.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ShadowSquare"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldHull::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldHull::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldHull.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RingworldHull.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldHull"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldHullFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldHullFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldHullFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RingworldHullFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldHullFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldStatue::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldStatue::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldStatue.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RingworldStatue.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldStatue"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRingworldTerrainStatue::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRingworldTerrainStatue::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RingworldTerrainStatue.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RingworldTerrainStatue.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RingworldTerrainStatue"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRain::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRain::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Rain.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Rain.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Rain"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLRainRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLRainRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "RainRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "RainRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("RainRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_pmv = GetUniformLoc("pmv");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSnow::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSnow::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Snow.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Snow.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Snow"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_offset = GetUniformLoc("offset");
+	m_p = GetUniformLoc("p");
+	m_size = GetUniformLoc("size");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLSnow::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSnowRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSnowRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "SnowRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "SnowRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("SnowRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_offset = GetUniformLoc("offset");
+	m_p = GetUniformLoc("p");
+	m_size = GetUniformLoc("size");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLSnowRingworld::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBlackHole::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBlackHole::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BlackHole.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "BlackHole.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BlackHole"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_rotSky = GetUniformLoc("rotSky");
+	m_tex = GetUniformLoc("tex");
+	m_texSky = GetUniformLoc("texSky");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBlackHoleSphere::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBlackHoleSphere::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BlackHoleSphere.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "BlackHoleSphere.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BlackHoleSphere"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLPhotonSphere::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLPhotonSphere::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "PhotonSphere.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "PhotonSphere.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("PhotonSphere"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModelTexColor::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelTexColor::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelTexColor.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ModelTexColor.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelTexColor"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_glow = GetUniformLoc("glow");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texPaletteHigh = GetUniformLoc("texPaletteHigh");
+	m_texPaletteLow = GetUniformLoc("texPaletteLow");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModelTexColor::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModelTexFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelTexFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelTexFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ModelTexFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelTexFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModelTexFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModelTexFogGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelTexFogGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelTexFogGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ModelTexFogGlobe.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelTexFogGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModelTexFogGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModelTexFogRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelTexFogRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelTexFogRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ModelTexFogRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelTexFogRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModelTexFogRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModelTex::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelTex::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelTex.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ModelTex.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelTex"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModelTex::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLModel::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModel::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Model.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Model.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normalShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Model"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_glow = GetUniformLoc("glow");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLModel::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLTexture::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLTexture::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Texture.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Texture.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Texture"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+}
+
+void AuGLSLTexture::Select()
+{
+	AuGLSLProgram::Select();
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLTexBar::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLTexBar::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "TexBar.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "TexBar.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("TexBar"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_colorLeft = GetUniformLoc("colorLeft");
+	m_colorRight = GetUniformLoc("colorRight");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+	m_threshold = GetUniformLoc("threshold");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLTexOffset::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLTexOffset::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "TexOffset.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "TexOffset.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("TexOffset"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_discardAlpha = GetUniformLoc("discardAlpha");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+void AuGLSLWarpTunnel::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLWarpTunnel::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "WarpTunnel.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "WarpTunnel.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("WarpTunnel"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+	m_rotationAngle = GetUniformLoc("rotationAngle");
+	m_texSky = GetUniformLoc("texSky");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLShield::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLShield::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Shield.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Shield.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Shield"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_btr = GetUniformLoc("btr");
+	m_btrScram = GetUniformLoc("btrScram");
+	m_color = GetUniformLoc("color");
+	m_fbl = GetUniformLoc("fbl");
+	m_fblScram = GetUniformLoc("fblScram");
+	m_pmv = GetUniformLoc("pmv");
+	m_scale = GetUniformLoc("scale");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+	m_texScram = GetUniformLoc("texScram");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLShieldHits::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLShieldHits::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ShieldHits.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "ShieldHits.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ShieldHits"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_btr = GetUniformLoc("btr");
+	m_btrScram = GetUniformLoc("btrScram");
+	m_color = GetUniformLoc("color");
+	m_fbl = GetUniformLoc("fbl");
+	m_fblScram = GetUniformLoc("fblScram");
+	for(int h=0; h<MAX_SHIELD_HIT_EFFECTS; h++)
+	{
+		m_hitDur[h] = GetUniformLoc(QString("hitDur[%1]").arg(h));
+		m_hitPos[h] = GetUniformLoc(QString("hitPos[%1]").arg(h));
+	}
+	m_pmv = GetUniformLoc("pmv");
+	m_scale = GetUniformLoc("scale");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+	m_texScram = GetUniformLoc("texScram");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGasGiant::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGasGiant::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GasGiant.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "GasGiant.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShine");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GasGiant"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmColor = GetUniformLoc("atmColor");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLGasGiantLayer::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGasGiantLayer::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GasGiantLayer.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "GasGiantLayer.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GasGiantLayer"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_atmColor = GetUniformLoc("atmColor");
+	m_atmRadius = GetUniformLoc("atmRadius");
+	m_offWx = GetUniformLoc("offWx");
+	m_pmv = GetUniformLoc("pmv");
+	m_tex = GetUniformLoc("tex");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLSplat::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSplat::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Splat.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Splat.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Splat"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_color = GetUniformLoc("color");
+	m_pmv = GetUniformLoc("pmv");
+	m_splatScale = GetUniformLoc("splatScale");
+	m_tex = GetUniformLoc("tex");
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimal::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimal::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Animal.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("Animal.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Animal"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimal::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Fog
+	float fogR, fogG, fogB, fogDensity;
+	re.CurrentFog(fogR, fogG, fogB, fogDensity);
+	SetFog(fogDensity, fogR, fogG, fogB);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalGlobe.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalGlobeFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalGlobeFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalGlobeFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalGlobeFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalGlobeFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalGlobeFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Fog
+	float fogR, fogG, fogB, fogDensity;
+	re.CurrentFog(fogR, fogG, fogB, fogDensity);
+	SetFog(fogDensity, fogR, fogG, fogB);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalRingworld.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalRingworldFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalRingworldFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalRingworldFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalRingworldFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordTopBottomIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDetailBlendIn");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalRingworldFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_bottomSkinColor = GetUniformLoc("bottomSkinColor");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texSkinTop = GetUniformLoc("texSkinTop");
+	m_texSkinBottom = GetUniformLoc("texSkinBottom");
+	m_texSkinDetail = GetUniformLoc("texSkinDetail");
+	m_topSkinColor = GetUniformLoc("topSkinColor");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalRingworldFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Fog
+	float fogR, fogG, fogB, fogDensity;
+	re.CurrentFog(fogR, fogG, fogB, fogDensity);
+	SetFog(fogDensity, fogR, fogG, fogB);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinBottom);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinDetail);
+	texUnit++;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldSkinTop);
+	texUnit++;
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothing::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothing::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothing.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothing.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothing"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothing::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothingFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothingFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothingFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothingFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothingFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothingFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothingGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothingGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothingGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothingGlobe.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothingGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothingGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothingGlobeFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothingGlobeFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothingGlobeFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothingGlobeFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothingGlobeFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothingGlobeFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothingRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothingRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothingRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothingRingworld.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothingRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothingRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalClothingRingworldFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalClothingRingworldFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalClothingRingworldFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("AnimalClothingRingworldFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordClothing");
+	m_GLf->glBindAttribLocation(m_Program, 5, "texCoordDecalBlendIn");
+	m_GLf->glBindAttribLocation(m_Program, 6, "dyeColorAlpha");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalClothingRingworldFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothingDecal = GetUniformLoc("texClothingDecal");
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_clothColor[c] = GetUniformLoc(QString("clothColor[%1]").arg(c));
+		m_texClothing[c] = GetUniformLoc(QString("texClothing[%1]").arg(c));
+	}
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalClothingRingworldFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	GLuint texUnit = GL_TEXTURE0;
+
+	m_GLf->glActiveTexture(texUnit);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothingDecal);
+	texUnit++;
+
+	for(int c=0; c<MAX_CLOTHING_TEXTURES; c++)
+	{
+		m_GLf->glActiveTexture(texUnit);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldClothing[c]);
+		texUnit++;
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHair::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHair::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHair.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHair.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHair"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHair::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHairFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHairFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHairFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHairFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHairFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHairFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHairGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHairGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHairGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHairGlobe.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHairGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHairGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHairGlobeFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHairGlobeFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHairGlobeFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHairGlobeFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHairGlobeFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHairGlobeFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHairRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHairRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHairRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHairRingworld.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHairRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHairRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalHairRingworldFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalHairRingworldFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalHairRingworldFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "AnimalHairRingworldFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+	m_GLf->glBindAttribLocation(m_Program, 4, "texCoordIn");
+	m_GLf->glBindAttribLocation(m_Program, 5, "hairColor");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalHairRingworldFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texHair = GetUniformLoc("texHair");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLAnimalHairRingworldFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Ambient light
+	float r,g,b,a;
+	re.CurrentAmbientLight(r, g, b, a);
+	SetAmbientLight(r, g, b);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldHair);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBody::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBody::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Body.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "Body.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Body"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBody::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBodyFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "BodyFog.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBodyFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBodyGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, AuGLSLShader::PerPixelLighting() ? "BodyGlobe.f" : "Body.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBodyGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBodyFogGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyFogGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyFogGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, AuGLSLShader::PerPixelLighting() ? "BodyFogGlobe.f" : "BodyFog.f",
+			opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyFogGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBodyFogGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBodyRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, AuGLSLShader::PerPixelLighting() ? "BodyRingworld.f" : "Body.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBodyRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLBodyFogRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyFogRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyFogRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, AuGLSLShader::PerPixelLighting() ? "BodyFogRingworld.f" : "BodyFog.f",
+			opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normal");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordShineTopface");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyFogRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowAlpha = GetUniformLoc("glowAlpha");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texClothes = GetUniformLoc("texClothes");
+	m_texClothesOffsetWear = GetUniformLoc("texClothesOffsetWear");
+	m_texSkin = GetUniformLoc("texSkin");
+	m_texSkinOffset = GetUniformLoc("texSkinOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLBodyFogRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec.x, sun.m_XVec.y, sun.m_XVec.z, sun.m_YVec.x, sun.m_YVec.y, sun.m_YVec.z);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	m_GLf->glActiveTexture(GL_TEXTURE1);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture1);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLAnimalDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLAnimalDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "AnimalDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("CloakDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 2, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneWeight");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("AnimalDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	for(int bm=0; bm<MAX_ANIMAL_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+}
+
+void AuGLSLBodyDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLBodyDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "BodyDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("CloakDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 3, "boneIndex");
+	m_GLf->glBindAttribLocation(m_Program, 4, "boneWeight");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("BodyDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	for(int bm=0; bm<MAX_BONES; bm++)
+		m_bM[bm] = GetUniformLoc(QString("bM[%1]").arg(bm));
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+}
+
+void AuGLSLModelDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLModelDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ModelDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("CloakDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 1, "position");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ModelDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+}
+
+void AuGLSLGlobeDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLGlobeDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "GlobeDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("GlobeDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("GlobeDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_clipCos = GetUniformLoc("clipCos");
+	m_clipUp = GetUniformLoc("clipUp");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+}
+
+void AuGLSLScDepthAlpha::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScDepthAlpha::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScDepthAlpha.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScDepthAlpha.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScDepthAlpha"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_mvA = GetUniformLoc("mv");
+	m_pA = GetUniformLoc("p");
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+		m_GLf->glUniform1i(m_texSurface[t], 1 + t);
+	}
+}
+
+void AuGLSLFloraDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLFloraDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "FloraDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("FloraDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordMovement");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("FloraDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_plantM = GetUniformLoc("plantM");
+	m_tex = GetUniformLoc("tex");
+	m_vForce = GetUniformLoc("vForce");
+	m_instanced = GetUniformLoc("instanced");
+	m_instanceBase = GetUniformLoc("instanceBase");
+	m_instances = GetUniformLoc("instances");
+	m_vForces = GetUniformLoc("vForces");
+	m_GLf->glUniform1i(m_instances, InstanceUnit);
+	m_GLf->glUniform1i(m_instanced, 0);
+}
+
+void AuGLSLScDepth::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScDepth::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScDepth.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScDepth.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScDepth"));
+		mb.exec();
+	}
+
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	m_GLf->glUseProgram(m_Program);
+
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+}
+
+void AuGLSLSc::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLSc::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "Sc.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("Sc.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("Sc"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLSc::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLScFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLScFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLScGlobe::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScGlobe::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScGlobe.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScGlobe.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScGlobe"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLScGlobe::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLScGlobeFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScGlobeFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScGlobeFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScGlobeFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScGlobeFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+	m_globeP = GetUniformLoc("light.globeP");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLScGlobeFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLScRingworld::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScRingworld::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScRingworld.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScRingworld.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScRingworld"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLScRingworld::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec, sun.m_YVec);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLScRingworldFog::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLScBase::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLScRingworldFog::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "ScRingworldFog.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, QString("ScRingworldFog.f"), opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "positionShine");
+	m_GLf->glBindAttribLocation(m_Program, 1, "normalReflect");
+	m_GLf->glBindAttribLocation(m_Program, 2, "texCoordIndex");
+	m_GLf->glBindAttribLocation(m_Program, 3, "texEffectAppl");
+	m_GLf->glBindAttribLocation(m_Program, 4, "paint");
+	m_GLf->glBindAttribLocation(m_Program, 5, "glow");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("ScRingworldFog"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_effectApply = GetUniformLoc("effectApply");
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_glowDiscard = GetUniformLoc("glowDiscard");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_texEffect = GetUniformLoc("texEffect");
+	for(int t=0; t<SCTEXI_Count; t++)
+		m_texSurface[t] = GetUniformLoc(QString("texSurface[%1]").arg(t));
+	m_vertAlpha = GetUniformLoc("vertAlpha");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_ambientUp = GetUniformLoc("light.ambientUp");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+		m_sunShadowAngle[sun] = GetUniformLoc(QString("light.sun%1.shadowAngle").arg(sun));
+		m_sunShadowCount[sun] = GetUniformLoc(QString("light.sun%1.shadowCount").arg(sun));
+		m_sunShadowXVec[sun] = GetUniformLoc(QString("light.sun%1.shadowXVec").arg(sun));
+		m_sunShadowYVec[sun] = GetUniformLoc(QString("light.sun%1.shadowYVec").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLScRingworldFog::Select(const AuMatrix4x4& projection, const AuGLEffects& re)
+{
+	AuGLSLScBase::Select(projection, re);
+	SetProjection(projection);
+	if(!m_SunsValid)
+	{
+		// Suns 
+		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
+		{
+			const AuGLSun& sun = re.Sun(sunIndex);
+			SetSun(sunIndex, sun.m_Enabled, sun.m_Attenuation, sun.m_ColorR, sun.m_ColorG, sun.m_ColorB,
+					sun.m_LocX, sun.m_LocY, sun.m_LocZ, sun.m_DiskRadius, 0, sun.m_ShadowCount,
+					sun.m_XVec, sun.m_YVec);
+		}
+		m_SunsValid = true;
+	}
+
+	if(!m_LightsValid)
+	{
+		// Point lights
+		for(unsigned int lightIndex=0; lightIndex<re.MaxLights(); lightIndex++)
+		{
+			const AuGLLight& light = re.Light(lightIndex);
+			SetLight(lightIndex, light.m_bEnabled, light.m_kL, light.m_kQ, light.m_ColorR, light.m_ColorG, light.m_ColorB,
+					light.m_Position.x, light.m_Position.y, light.m_Position.z, light.m_cosOuter, light.m_cosInner,
+					light.m_Direction.x, light.m_Direction.y, light.m_Direction.z);
+		}
+		m_LightsValid = true;
+	}
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+	for(int t=0; t<SCTEXI_Count; t++)
+	{
+		m_GLf->glActiveTexture(GL_TEXTURE1 + t);
+		m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture[t]);
+	}
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
+
+void AuGLSLLavaNoBump::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+{
+	AuGLSLProgram::Build(GLf, opt);
+
+	// Create a shader program.
+	if(s_DebugGLSL)
+		qDebug() << "AuGLSLLavaNoBump::Build";
+	Q_ASSERT(!m_Program);
+	m_Program = m_GLf->glCreateProgram();
+
+	// Load and compile source code for individual shaders that comprise the shader program.
+	AuGLSLShader vs(*m_GLf, GL_VERTEX_SHADER, "LavaNoBump.v", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, vs.Id());
+
+	AuGLSLShader fs(*m_GLf, GL_FRAGMENT_SHADER, "LavaNoBump.f", opt.MaxLights());
+	m_GLf->glAttachShader(m_Program, fs.Id());
+
+	// Bind user defined 'in' variables to vertex attribute indices.
+	m_GLf->glBindAttribLocation(m_Program, 0, "position");
+	m_GLf->glBindAttribLocation(m_Program, 1, "texCoord");
+
+	// Bind user defined 'out' variable to data buffer.
+	m_GLf->glBindFragDataLocation(m_Program, 0, "fragColor");
+
+	// Link the shader program.
+	m_GLf->glLinkProgram(m_Program);
+	GLint linked;
+	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+#if !defined(QT_NO_DEBUG)
+	DumpProgramInfoLog();
+#endif
+	if(!linked)
+	{
+		AuGLSLErr mb(QObject::tr("Shader Linking Error"),
+				QObject::tr("<html>Failed to link <b>%2</b> shader.<br>"
+					"This is a critical error. "
+					"The program must abort.<br><br>%1</html>")
+				.arg(GetProgramInfoLog())
+				.arg("LavaNoBump"));
+		mb.exec();
+		//exit(-1);
+	}
+
+	// Clean up.
+	m_GLf->glDetachShader(m_Program, vs.Id());
+	m_GLf->glDeleteShader(vs.Id());
+
+	m_GLf->glDetachShader(m_Program, fs.Id());
+	m_GLf->glDeleteShader(fs.Id());
+
+	// Install program object as part of current GL state so we can query locations of uniform variables.
+	m_GLf->glUseProgram(m_Program);
+
+	// Locate uniform variables. Their locations will not change unless/until the program is relinked.
+	m_fogColor = GetUniformLoc("fogColor");
+	m_fogDensity = GetUniformLoc("fogDensity");
+	m_mv = GetUniformLoc("mv");
+	m_p = GetUniformLoc("p");
+	m_tex = GetUniformLoc("tex");
+	m_texOffset = GetUniformLoc("texOffset");
+
+	m_ambient = GetUniformLoc("light.ambient");
+	m_eyeLocation = GetUniformLoc("light.eyeLocation");
+
+	for(int sun=0; sun<MAX_SUNS; sun++)
+	{
+		m_sunEnabled[sun] = GetUniformLoc(QString("light.sun%1.enabled").arg(sun));
+		m_sunAttenuation[sun] = GetUniformLoc(QString("light.sun%1.attenuation").arg(sun));
+		m_sunColor[sun] = GetUniformLoc(QString("light.sun%1.color").arg(sun));
+		m_sunPosition[sun] = GetUniformLoc(QString("light.sun%1.position").arg(sun));
+		m_sunRadius[sun] = GetUniformLoc(QString("light.sun%1.radius").arg(sun));
+	}
+
+	for(unsigned int light=0; light<opt.MaxLights(); light++)
+	{
+		m_lightEnabled[light] = GetUniformLoc(QString("light.light[%1].enabled").arg(light));
+		m_lightKL[light] = GetUniformLoc(QString("light.light[%1].kL").arg(light));
+		m_lightKQ[light] = GetUniformLoc(QString("light.light[%1].kQ").arg(light));
+		m_lightColor[light] = GetUniformLoc(QString("light.light[%1].color").arg(light));
+		m_lightPosition[light] = GetUniformLoc(QString("light.light[%1].position").arg(light));
+		m_lightCosOuterCone[light] = GetUniformLoc(QString("light.light[%1].cosOuterCone").arg(light));
+		m_lightCosInnerCone[light] = GetUniformLoc(QString("light.light[%1].cosInnerCone").arg(light));
+		m_lightDirection[light] = GetUniformLoc(QString("light.light[%1].direction").arg(light));
+	}
+}
+
+void AuGLSLLavaNoBump::Select(const AuMatrix4x4& projection)
+{
+	AuGLSLProgram::Select();
+	SetProjection(projection);
+
+	// Remember previous texture bindings.
+	m_GLf->glActiveTexture(GL_TEXTURE0);
+	m_GLf->glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_OldTexture0);
+}
+
+//-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|

@@ -1,0 +1,13 @@
+{
+	"worlds": [
+		{
+			"system": "KH'NBE'IP'c", "planet": "habitable",
+			"radiusKm": 6400,
+			"atmosphere": { "density": 70, "type": "Standard" },
+			"water": 66,
+			"style": "Continental",
+			"randomFeatures": false,
+			"heightmap": { "file": "terra.png", "lowM": -600, "highM": 500, "detail": 0.15 }
+		}
+	]
+}
