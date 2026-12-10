@@ -9,6 +9,8 @@ x-server-environment: &server-environment
   AU_DB_PASSWORD: ${AU_DB_PASSWORD}
   AU_PUBLIC_ENDPOINTS: "1"
   AU_PASSWORD_ITERATIONS: "${PASSWORD_ITERATIONS:-310000}"
+  AU_BP_V2_DB: "19"
+  AU_BP_V2_LIMIT: "1"
 
 x-server: &server
   image: ${SERVER_IMAGE}
@@ -57,10 +59,11 @@ services:
       - server
     healthcheck:
       test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 5 http://127.0.0.1/cgi-bin/health.cgi | grep -qx ok"]
-      interval: 10s
       timeout: 6s
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
       retries: 3
-      start_period: 5s
     logging:
       driver: local
       options:
@@ -122,9 +125,11 @@ services:
       - server
     healthcheck:
       test: ["CMD-SHELL", "pg_isready --host 127.0.0.1 --username postgres --dbname auLogin"]
-      interval: 5s
       timeout: 5s
-      retries: 30
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
     logging:
       driver: local
       options:
@@ -143,10 +148,11 @@ services:
           - login.openshores.net
     healthcheck:
       test: ["CMD-SHELL", "grep -qx 'Server Map' aulogin.txt"]
-      interval: 5s
       timeout: 3s
-      retries: 30
-      start_period: 5s
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
   login-worker:
     <<: *server
@@ -163,9 +169,11 @@ services:
       - "${BIND_ADDRESS}:${LOGIN_WORKER_PORT}:16757/tcp"
     healthcheck:
       test: ["CMD", "/opt/openshores/bin/health-port", "16757"]
-      interval: 5s
       timeout: 3s
-      retries: 20
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
   mail-master:
     <<: *server
@@ -184,10 +192,11 @@ services:
           - mail.openshores.net
     healthcheck:
       test: ["CMD-SHELL", "grep -qx 'Server Map' aumail.txt"]
-      interval: 5s
       timeout: 3s
-      retries: 30
-      start_period: 5s
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
   mail-worker:
     <<: *server
@@ -206,9 +215,11 @@ services:
       - "${BIND_ADDRESS}:${MAIL_WORKER_PORT}:16758/tcp"
     healthcheck:
       test: ["CMD", "/opt/openshores/bin/health-port", "16758"]
-      interval: 5s
       timeout: 3s
-      retries: 20
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
   scene-master:
     <<: *server
@@ -242,10 +253,11 @@ services:
           - scene.openshores.net
     healthcheck:
       test: ["CMD", "/opt/openshores/bin/health-port", "16756", "16759"]
-      interval: 5s
       timeout: 3s
-      retries: 30
-      start_period: 10s
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
   scene-manager:
     <<: *server
@@ -269,10 +281,11 @@ services:
       - "${BIND_ADDRESS}:${SCENE_MANAGER_PORT}:${SCENE_MANAGER_PORT}/tcp"
     healthcheck:
       test: ["CMD", "/opt/openshores/bin/health-port", "16756", "${SCENE_MANAGER_PORT}"]
-      interval: 5s
       timeout: 3s
-      retries: 30
-      start_period: 10s
+      interval: 60s
+      start_interval: 5s
+      start_period: 180s
+      retries: 3
 
 networks:
   server:

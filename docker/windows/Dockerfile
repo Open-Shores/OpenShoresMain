@@ -67,5 +67,17 @@ RUN make -j"$(nproc)" \
 ENV PATH="/opt/mxe/usr/bin:${PATH}"
 ENV MXE_TARGET="${MXE_TARGET}"
 
+ADD --checksum=sha256:eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3 \
+    https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz /opt/zstd-1.5.7.tar.gz
+RUN mkdir /tmp/zstd \
+    && tar -xzf /opt/zstd-1.5.7.tar.gz -C /tmp/zstd --strip-components=1 \
+    && make -C /tmp/zstd/lib -j2 libzstd.a \
+        CC="${MXE_TARGET}-gcc" AR="${MXE_TARGET}-ar" \
+        ZSTD_NO_ASM=1 ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DICTBUILDER=0 \
+        MOREFLAGS="-DZSTD_TRACE=0" \
+    && install -D -m 0644 /tmp/zstd/lib/libzstd.a /opt/zstd-1.5.7/lib/libzstd.a \
+    && install -D -m 0644 -t /opt/zstd-1.5.7/include /tmp/zstd/lib/zstd.h /tmp/zstd/lib/zstd_errors.h \
+    && rm -rf /tmp/zstd
+
 WORKDIR /src
 CMD ["/bin/bash"]
