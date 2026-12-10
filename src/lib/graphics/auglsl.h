@@ -535,7 +535,8 @@ public:
 	// Deletes this VAO.
 	inline void DeleteGL()
 	{
-		//Q_ASSERT(m_GLf);
+		if(!m_GLf)
+			return;
 		//Q_ASSERT(m_Buffers);
 		m_GLf->glDeleteBuffers(m_BufferCount, m_Buffers);
 		m_BufferCount = 0;
