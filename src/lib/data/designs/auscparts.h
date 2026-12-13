@@ -8,6 +8,7 @@
 #ifndef AuScParts_H
 #define AuScParts_H
 
+#include <atomic>
 #include <memory>
 #include <QSet>
 #include "audata.h"
@@ -340,6 +341,9 @@ private:
 	quint16								m_PartId;				// Starting point for finding the next part id. Not stored.
 	QSet<quint16>						m_Generated;
 	QSet<quint16>						m_Refilled;
+	mutable std::atomic<int>			m_PlanCacheSize{-1};
+	mutable std::atomic<int>			m_PlanCacheKey{0};
+	mutable std::atomic<const AuScPart*>	m_PlanCachePart{nullptr};
 
 public:	// Constructors
 	AuScParts();

@@ -1,6 +1,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 // $Id: auether.h,v 1.32 2022/04/15 16:13:22 daveh Exp $
 // Copyright (c) 2022 Hazeron Freehold LLC
+// Portions copyright (c) 2026 OpenShores
 // All rights reserved.
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
@@ -141,6 +142,8 @@ public:	// Methods
 	// Lists IsNormal atoms that have 'parentId' as their parent.
 	void ListNormalSubatoms(const AuId& parentId, DaAtomList& subatoms) const;
 
+	bool WalkNormalSubatoms(const AuId& parentId, int (*classify)(const DaAtom*), bool skipInstance, DaAtomList& found) const;
+
 	// Lists IsNormal atoms that have 'parentId' as their parent. Recursively lists all subatoms of those atoms.
 	void ListNormalSubatomsRecursive(const AuId& parentId, DaAtomList& subatoms) const;
 
@@ -231,6 +234,9 @@ private:
 
 	// Lock must already be locked.
 	void ListNormalSubatomsRecursiveLocked(const AuId& parentId, DaAtomList& subs) const;
+
+	bool WalkNormalSubatomsLocked(const AuId& parentId, int (*classify)(const DaAtom*), bool skipInstance,
+			DaAtomList& found) const;
 
 	// Lock must already be locked.
 	void ListNormalSubatomsRecursiveNoInstanceLocked(const AuId& parentId, DaAtomList& subs) const;

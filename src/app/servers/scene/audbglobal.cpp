@@ -529,9 +529,12 @@ void AuDbGlobal::AtomAdded(const AuId& idAtom)
 	// Remove it from the change list.
 	// Sometimes an atom has already been added to the change list because it
 	// gets modified before actually being added to a parent atom.
-	int idxChg = m_ChangedAtomIds.indexOf(idAtom);
-	if(idxChg >= 0)
-		m_ChangedAtomIds.removeAt(idxChg);	// Remove it from the change list.
+	if(m_ChangedAtomSet.remove(idAtom))
+	{
+		int idxChg = m_ChangedAtomIds.indexOf(idAtom);
+		if(idxChg >= 0)
+			m_ChangedAtomIds.removeAt(idxChg);	// Remove it from the change list.
+	}
 	m_muAtomTransactions.unlock();
 }
 
@@ -549,10 +552,11 @@ void AuDbGlobal::AtomChanged(const AuId& idAtom)
 		{
 			// Add the atom to the changed list so it will be updated by the
 			// db thread.
-			if(!m_ChangedAtomIds.contains(idAtom))
+			if(!m_ChangedAtomSet.contains(idAtom))
 			{
 				//qDebug("AuDbGlobal::AtomChanged - id %d", idAtom.GetID());
 				m_ChangedAtomIds.append(idAtom);
+				m_ChangedAtomSet.insert(idAtom);
 			}
 		}
 	}
@@ -568,9 +572,12 @@ void AuDbGlobal::AtomDeleted(const AuId& idAtom)
 {
 	m_muAtomTransactions.lock();
 	// No need to update the atom if it's going to be deleted.
-	int idxChg = m_ChangedAtomIds.indexOf(idAtom);
-	if(idxChg >= 0)
-		m_ChangedAtomIds.removeAt(idxChg);	// Remove it from the change list.
+	if(m_ChangedAtomSet.remove(idAtom))
+	{
+		int idxChg = m_ChangedAtomIds.indexOf(idAtom);
+		if(idxChg >= 0)
+			m_ChangedAtomIds.removeAt(idxChg);	// Remove it from the change list.
+	}
 
 	// No need to delete the atom if it hasn't been added to the db yet.
 	// We can simply remove it from the add list.
@@ -607,25 +614,34 @@ void AuDbGlobal::RequeueAtomTransactions(const AuIdList& added, const AuIdList& 
 			m_DeletedAtomIds.removeAt(del);
 			continue;
 		}
-		int chg = m_ChangedAtomIds.indexOf(*it);
-		if(chg >= 0)
-			m_ChangedAtomIds.removeAt(chg);
+		if(m_ChangedAtomSet.remove(*it))
+		{
+			int chg = m_ChangedAtomIds.indexOf(*it);
+			if(chg >= 0)
+				m_ChangedAtomIds.removeAt(chg);
+		}
 		if(!m_AddedAtomIds.contains(*it))
 			m_AddedAtomIds.append(*it);
 	}
 	for(AuIdList::const_iterator it = changed.cbegin(); it != changed.cend(); it++)
-		if(!m_AddedAtomIds.contains(*it) && !m_DeletedAtomIds.contains(*it) && !m_ChangedAtomIds.contains(*it))
+		if(!m_AddedAtomIds.contains(*it) && !m_DeletedAtomIds.contains(*it) && !m_ChangedAtomSet.contains(*it))
+		{
 			m_ChangedAtomIds.append(*it);
+			m_ChangedAtomSet.insert(*it);
+		}
 	for(AuIdList::const_iterator it = deleted.cbegin(); it != deleted.cend(); it++)
 	{
-		int chg = m_ChangedAtomIds.indexOf(*it);
-		if(chg >= 0)
-			m_ChangedAtomIds.removeAt(chg);
+		if(m_ChangedAtomSet.remove(*it))
+		{
+			int chg = m_ChangedAtomIds.indexOf(*it);
+			if(chg >= 0)
+				m_ChangedAtomIds.removeAt(chg);
+		}
 		if(!m_AddedAtomIds.contains(*it) && !m_DeletedAtomIds.contains(*it))
 			m_DeletedAtomIds.append(*it);
 	}
 	for(AuIdList::const_iterator it = departed.cbegin(); it != departed.cend(); it++)
-		if(!m_AddedAtomIds.contains(*it) && !m_ChangedAtomIds.contains(*it) && !m_DeletedAtomIds.contains(*it))
+		if(!m_AddedAtomIds.contains(*it) && !m_ChangedAtomSet.contains(*it) && !m_DeletedAtomIds.contains(*it))
 			m_DepartedAtoms.AddIfUnique(*it);
 	m_muAtomTransactions.unlock();
 }

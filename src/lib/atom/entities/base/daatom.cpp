@@ -1454,8 +1454,94 @@ void DaAtom::FindPeopleOnLine(DaAtomList& people)
 	subs.FindPeopleOnLine(people);
 }
 
+namespace
+{
+int WalkFastSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_WALK_FAST") ?
+			qEnvironmentVariableIntValue("AU_WALK_FAST") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+thread_local bool t_WalkSlow = false;
+
+struct WalkFastStats
+{
+	quint64								m_Walks = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local WalkFastStats t_WalkFast;
+
+int WalkMode()
+{
+	return t_WalkSlow ? 0 : WalkFastSetting();
+}
+
+void WalkFastCount(bool mismatch)
+{
+	WalkFastStats& s = t_WalkFast;
+	s.m_Walks++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "WalkFast MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "WalkFast mode" << WalkFastSetting() << "walks" << s.m_Walks << "mismatches" << s.m_Mismatches;
+		s.m_Walks = 0;
+		s.m_Report.restart();
+	}
+}
+
+int WalkVehicles(const DaAtom* a)
+{
+	return dynamic_cast<const DaVehicle*>(a) ? 6 : 2;
+}
+
+int WalkPeople(const DaAtom* a)
+{
+	return dynamic_cast<const DaPerson*>(a) ? 6 : 2;
+}
+
+int WalkDefenseTargets(const DaAtom* a)
+{
+	return (dynamic_cast<const DaVessel*>(a) || dynamic_cast<const DaAsteroid*>(a)) ? 1 : 2;
+}
+
+bool WalkFast(const DaAtom* root, int mode, int (*classify)(const DaAtom*), bool skipInstance, DaAtomList& found)
+{
+	AuEther* ether = root->Ether();
+	return mode && ether && ether->WalkNormalSubatoms(root->Id(), classify, skipInstance, found);
+}
+}
+
 void DaAtom::FindPeopleOnLineRecursive(DaAtomList& people) const
 {
+	int walk = WalkMode();
+	DaAtomList found;
+	if(WalkFast(this, walk, WalkPeople, false, found))
+	{
+		DaAtomList online;
+		for(DaAtomList::const_iterator it = found.cbegin(); it != found.cend(); it++)
+			if(((const DaPerson*)*it)->IsOnLine())
+				online.append(*it);
+		if(walk == 1)
+		{
+			people.append(online);
+			WalkFastCount(false);
+			return;
+		}
+		DaAtomList old;
+		t_WalkSlow = true;
+		DaAtomList oldSubs;
+		ListNormalSubatoms(oldSubs);
+		oldSubs.FindPeopleOnLineRecursive(old);
+		t_WalkSlow = false;
+		WalkFastCount(old != online);
+		people.append(old);
+		return;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	subs.FindPeopleOnLineRecursive(people);
@@ -1756,6 +1842,26 @@ void DaAtom::FindCitizensRecursive(DaAtomList& citizens) const
 
 void DaAtom::FindVehiclesRecursive(DaAtomList& vehicles) const
 {
+	int walk = WalkMode();
+	DaAtomList found;
+	if(WalkFast(this, walk, WalkVehicles, true, found))
+	{
+		if(walk == 1)
+		{
+			vehicles.append(found);
+			WalkFastCount(false);
+			return;
+		}
+		DaAtomList old;
+		t_WalkSlow = true;
+		DaAtomList oldSubs;
+		ListNormalSubatoms(oldSubs);
+		oldSubs.FindVehiclesRecursive(old);
+		t_WalkSlow = false;
+		WalkFastCount(old != found);
+		vehicles.append(old);
+		return;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	subs.FindVehiclesRecursive(vehicles);
@@ -1763,6 +1869,30 @@ void DaAtom::FindVehiclesRecursive(DaAtomList& vehicles) const
 
 void DaAtom::FindVehiclesRecursive(DaAtomList& vehicles, const AuId& motherShipId) const
 {
+	int walk = WalkMode();
+	DaAtomList found;
+	if(WalkFast(this, walk, WalkVehicles, true, found))
+	{
+		DaAtomList mine;
+		for(DaAtomList::const_iterator it = found.cbegin(); it != found.cend(); it++)
+			if(((const DaVehicle*)*it)->MotherShip() == motherShipId)
+				mine.append(*it);
+		if(walk == 1)
+		{
+			vehicles.append(mine);
+			WalkFastCount(false);
+			return;
+		}
+		DaAtomList old;
+		t_WalkSlow = true;
+		DaAtomList oldSubs;
+		ListNormalSubatoms(oldSubs);
+		oldSubs.FindVehiclesRecursive(old, motherShipId);
+		t_WalkSlow = false;
+		WalkFastCount(old != mine);
+		vehicles.append(old);
+		return;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	subs.FindVehiclesRecursive(vehicles, motherShipId);
@@ -2274,6 +2404,93 @@ static bool ShipsPassThrough(const DaAtom* a, const DaAtom* b)
 	return ShipInFastFlight(a) || ShipInFastFlight(b);
 }
 
+namespace
+{
+int CollideFastSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_COLLIDE_FAST") ?
+			qEnvironmentVariableIntValue("AU_COLLIDE_FAST") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct CollideFastStats
+{
+	quint64								m_Long = 0;
+	quint64								m_Skipped = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local CollideFastStats t_CollideFast;
+
+void CollideFastCount(bool outOfReach, bool mismatch)
+{
+	CollideFastStats& s = t_CollideFast;
+	s.m_Long++;
+	if(outOfReach)
+		s.m_Skipped++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "CollideFast MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "CollideFast mode" << CollideFastSetting() << "long" << s.m_Long << "skipped" << s.m_Skipped
+			<< "mismatches" << s.m_Mismatches;
+		s.m_Long = s.m_Skipped = 0;
+		s.m_Report.restart();
+	}
+}
+
+bool SegmentTouchesBox(const AuPoint& a, const AuPoint& b, const AuPoint& mn, const AuPoint& mx)
+{
+	const double o[3] = { a.x, a.y, a.z };
+	double d[3] = { b.x - a.x, b.y - a.y, b.z - a.z };
+	double lo[3] = { mn.x, mn.y, mn.z };
+	double hi[3] = { mx.x, mx.y, mx.z };
+	double t0 = 0, t1 = 1;
+	for(int k=0; k<3; k++)
+	{
+		if(fabs(d[k]) < .000000000001)
+		{
+			if(o[k] < lo[k] || o[k] > hi[k])
+				return false;
+			continue;
+		}
+		double ta = (lo[k] - o[k]) / d[k];
+		double tb = (hi[k] - o[k]) / d[k];
+		if(ta > tb)
+			qSwap(ta, tb);
+		t0 = MAX(ta, t0);
+		t1 = MIN(t1, tb);
+		if(t0 > t1)
+			return false;
+	}
+	return true;
+}
+
+bool LongStepOutOfReach(const DaAtom* peer, const AuBox& ext, const AuPoint& from, const AuPoint& to)
+{
+	const DaBd* bd = dynamic_cast<const DaBd*>(peer);
+	if(!bd || bd->IndustryId() == IID_Fence || !bd->IsDesignDataCacheValid())
+		return false;
+	AuPoint mn(ext.m_fCorners[0]), mx(ext.m_fCorners[0]);
+	for(int ic=1; ic<8; ic++)
+	{
+		const AuPoint& c = ext.m_fCorners[ic];
+		mn.x = MIN(mn.x, c.x);
+		mn.y = MIN(mn.y, c.y);
+		mn.z = MIN(mn.z, c.z);
+		mx.x = MAX(c.x, mx.x);
+		mx.y = MAX(c.y, mx.y);
+		mx.z = MAX(c.z, mx.z);
+	}
+	double margin = 25.*FeetPerMeter();
+	mn -= AuPoint(margin, margin, margin);
+	mx += AuPoint(margin, margin, margin);
+	return !SegmentTouchesBox(from, to, mn, mx);
+}
+}
+
 DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, const AuPoint &foldloc, const AuPoint &fnuloc,
 		DaAtom*& pHit, AuPoint& hitLoc, AuPoint& hitNormal, const AuBox& fMoveExt)
 {
@@ -2288,7 +2505,8 @@ DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, con
 	AuIdList peers;
 	DaAtomList subs;
 	pParent->ListNormalSubatoms(subs);
-	for(DaAtomList::const_iterator it = subs.cbegin(); it != subs.cend(); it++)
+	int collideFast = CollideFastSetting();
+	for(DaAtomList::const_iterator it = subs.cbegin(); !collideFast && it != subs.cend(); it++)
 	{
 		DaAtom* pAtom = *it;
 		if(Is(pAtom->Id()))
@@ -2299,10 +2517,13 @@ DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, con
 	// When the movement step is large, we check peers for rough collision with the movement segment.
 	bool checkPathBlocked = foldloc.Distance2(fnuloc) > FeetPerMeter()*FeetPerMeter();
 	AuBox fext;
-	for(AuIdList::iterator it = peers.begin(); it != peers.end(); it++)
+	int peerCount = collideFast ? subs.size() : peers.size();
+	for(int pi=0; pi<peerCount; pi++)
 	{
-		DaAtom* pAtom = subs.FindId(*it);
+		DaAtom* pAtom = collideFast ? subs.at(pi) : subs.FindId(peers.at(pi));
 		if(!pAtom)
+			continue;
+		if(collideFast && Is(pAtom->Id()))
 			continue;
 		if(!pAtom->IsNormal())
 			continue;
@@ -2363,15 +2584,25 @@ DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, con
 		}
 		else if(checkPathBlocked)
 		{
+			bool outOfReach = collideFast && LongStepOutOfReach(pAtom, fext, foldloc, fnuloc);
+			if(outOfReach && collideFast == 1)
+			{
+				CollideFastCount(true, false);
+				continue;
+			}
 			// Extents don't intersect so we will at least check to see if the path is blocked.
 			// Calculate locations relative to the atom.
 			AuPoint oloc = t.UnProject(foldloc);
 			AuPoint nloc = t.UnProject(fnuloc);
 			if(pAtom->IsPathBlocked(oloc, nloc, hitLoc, hitNormal, this))
 			{
+				if(collideFast)
+					CollideFastCount(outOfReach, outOfReach);
 				pHit = pAtom;
 				return CT_HitPeer;
 			}
+			if(collideFast)
+				CollideFastCount(outOfReach, false);
 		}
 	}
 	return CT_Miss;
@@ -4332,8 +4563,134 @@ void DaAtom::FindCitizens(DaAtomList& citizens)
 	}
 }
 
+namespace
+{
+int StarCacheSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_STAR_CACHE") ? qEnvironmentVariableIntValue("AU_STAR_CACHE") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct StarCacheEntry
+{
+	QVector<AuId>						m_Stars;
+	qint64								m_Ms = 0;
+};
+
+struct StarCacheStats
+{
+	quint64								m_Hits = 0;
+	quint64								m_Scans = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local QHash<AuId, StarCacheEntry> t_StarCache;
+thread_local StarCacheStats t_StarStats;
+
+struct StarCacheClock
+{
+	StarCacheClock()
+	{
+		m_Clock.start();
+	}
+
+	QElapsedTimer						m_Clock;
+};
+
+qint64 StarCacheNowMs()
+{
+	static StarCacheClock s_Clock;
+	return s_Clock.m_Clock.elapsed();
+}
+
+void StarCacheCount(bool hit, bool mismatch)
+{
+	StarCacheStats& s = t_StarStats;
+	if(hit)
+		s.m_Hits++;
+	else
+		s.m_Scans++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "StarCache MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "StarCache mode" << StarCacheSetting() << "hits" << s.m_Hits << "scans" << s.m_Scans << "mismatches"
+			<< s.m_Mismatches << "held" << t_StarCache.size();
+		s.m_Hits = s.m_Scans = 0;
+		s.m_Report.restart();
+		if(t_StarCache.size() > 20000)
+			t_StarCache.clear();
+	}
+}
+
+bool StarCacheGet(const DaAtom* me, DaAtomList& stars)
+{
+	AuEther* ether = me->Ether();
+	if(!ether)
+		return false;
+	QHash<AuId, StarCacheEntry>::const_iterator ci = t_StarCache.constFind(me->Id());
+	if(ci == t_StarCache.cend() || StarCacheNowMs() - (*ci).m_Ms > 10000)
+		return false;
+	for(QVector<AuId>::const_iterator si = (*ci).m_Stars.cbegin(); si != (*ci).m_Stars.cend(); si++)
+	{
+		DaAtom* atom = ether->FindAtom(*si);
+		if(!atom || !atom->IsNormal() || atom->ParentId() != me->Id() || !dynamic_cast<DaStar*>(atom))
+			return false;
+		stars.append(atom);
+	}
+	return true;
+}
+
+void StarCachePut(const DaAtom* me, const DaAtomList& stars)
+{
+	if(stars.empty())
+	{
+		t_StarCache.remove(me->Id());
+		return;
+	}
+	StarCacheEntry e;
+	for(DaAtomList::const_iterator si = stars.cbegin(); si != stars.cend(); si++)
+		e.m_Stars.append((*si)->Id());
+	e.m_Ms = StarCacheNowMs();
+	t_StarCache.insert(me->Id(), e);
+}
+
+void StarScan(const DaAtom* me, DaAtomList& stars)
+{
+	DaAtomList subs;
+	me->ListNormalSubatoms(subs);
+	for(DaAtomList::const_iterator it = subs.cbegin(); it != subs.cend(); it++)
+		if(dynamic_cast<DaStar*>(*it))
+			stars.append(*it);
+}
+
+bool StarCached(const DaAtom* me, DaAtomList& stars)
+{
+	int mode = StarCacheSetting();
+	if(!mode)
+		return false;
+	DaAtomList cached;
+	bool have = StarCacheGet(me, cached);
+	if(have && mode == 1)
+	{
+		StarCacheCount(true, false);
+		stars = cached;
+		return true;
+	}
+	StarScan(me, stars);
+	StarCacheCount(false, have && cached != stars);
+	StarCachePut(me, stars);
+	return true;
+}
+}
+
 DaStar* DaAtom::FindStar() const
 {
+	DaAtomList found;
+	if(StarCached(this, found))
+		return found.empty() ? NULL : dynamic_cast<DaStar*>(found.first());
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	for(DaAtomList::const_iterator it = subs.cbegin(); it != subs.cend(); it++)
@@ -4385,6 +4742,12 @@ void DaAtom::ListPlanets(DaAtomList &al) const	// List planets subordinate to th
 
 void DaAtom::ListStars(DaAtomList &al) const	// List stars subordinate to this atom. Not recursive.
 {
+	DaAtomList found;
+	if(StarCached(this, found))
+	{
+		al.append(found);
+		return;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	for(DaAtomList::const_iterator it = subs.cbegin(); it != subs.cend(); it++)
@@ -4834,7 +5197,120 @@ double DaAtom::DistanceToAtom(const DaAtom* otherAtom, const DaAtom* knownCommon
 	return myloc.Distance(oloc);
 }
 
+namespace
+{
+thread_local DaSceneDistanceHint* t_SceneHint = 0;
+
+struct RingSyncStats
+{
+	quint64								m_Hinted = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local RingSyncStats t_RingSync;
+
+void RingSyncCount(bool mismatch)
+{
+	RingSyncStats& s = t_RingSync;
+	s.m_Hinted++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "RingSync MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "RingSync mode" << DaSceneDistanceHint::Mode() << "hinted" << s.m_Hinted << "mismatches" << s.m_Mismatches;
+		s.m_Hinted = 0;
+		s.m_Report.restart();
+	}
+}
+}
+
+int DaSceneDistanceHint::Mode()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_RING_SYNC") ?
+			qEnvironmentVariableIntValue("AU_RING_SYNC") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+DaSceneDistanceHint::DaSceneDistanceHint(const DaAtom* section, const DaAtom* scene)
+	: m_Section(section), m_Scene(scene), m_PathLen(0), m_Prev(0), m_Registered(false), m_Valid(false)
+{
+	if(!Mode())
+		return;
+	m_Prev = t_SceneHint;
+	t_SceneHint = this;
+	m_Registered = true;
+	if(!section || !scene || section->CanRenderEnvironment() || !section->FindEnvironmentAtom())
+		return;
+	const DaAtom* a = scene;
+	while(a != section)
+	{
+		if(m_PathLen >= c_MaxPath)
+			return;
+		m_Path[m_PathLen++] = a;
+		const DaAtom* p = a->Parent();
+		if(!p || (p != section && p->CanRenderEnvironment()))
+			return;
+		a = p;
+	}
+	if(!scene->GetLocationRelativeToParent(m_SceneLoc, section))
+		return;
+	m_Valid = m_PathLen > 0;
+}
+
+DaSceneDistanceHint::~DaSceneDistanceHint()
+{
+	if(m_Registered)
+		t_SceneHint = m_Prev;
+}
+
+bool DaSceneDistanceHint::Distance2(const DaAtom* atom, const DaAtom* other, bool fresh, double& d2)
+{
+	const DaSceneDistanceHint* h = t_SceneHint;
+	if(!h || !h->m_Valid || other != h->m_Scene || atom == h->m_Section)
+		return false;
+	AuMatrix4x4 tModel;
+	const DaAtom* a = atom;
+	int depth = 0;
+	while(a != h->m_Section)
+	{
+		for(int i=0; i<h->m_PathLen; i++)
+			if(h->m_Path[i] == a)
+				return false;
+		if((a != atom && a->CanRenderEnvironment()) || ++depth > c_MaxPath)
+			return false;
+		const DaAtom* p = a->Parent();
+		if(!p)
+			return false;
+		tModel = a->Transform() * tModel;
+		a = p;
+	}
+	AuPoint sceneLoc(h->m_SceneLoc);
+	if(fresh && !h->m_Scene->GetLocationRelativeToParent(sceneLoc, h->m_Section))
+		return false;
+	AuPoint myloc = tModel.Project(AuPoint(0,0));
+	d2 = myloc.Distance2(sceneLoc);
+	return true;
+}
+
 double DaAtom::DistanceToAtom2(const DaAtom* otherAtom, const DaAtom* knownCommonParent) const
+{
+	int ringSync = (t_SceneHint && !knownCommonParent) ? DaSceneDistanceHint::Mode() : 0;
+	double hinted = 0;
+	bool useHint = ringSync && DaSceneDistanceHint::Distance2(this, otherAtom, ringSync == 2, hinted);
+	if(useHint && ringSync == 1)
+	{
+		RingSyncCount(false);
+		return hinted;
+	}
+	double d2 = FullDistanceToAtom2(otherAtom, knownCommonParent);
+	if(useHint)
+		RingSyncCount(d2 != hinted);
+	return d2;
+}
+
+double DaAtom::FullDistanceToAtom2(const DaAtom* otherAtom, const DaAtom* knownCommonParent) const
 {
 	const DaAtom* common = CommonParent(otherAtom, knownCommonParent);
 	if(!common)
@@ -6761,6 +7237,33 @@ bool DaAtom::IsInTransition() const
 void DaAtom::FindClosestDefenseBaseTargetRecursive(int gunnerDomain, const AuId& gunnerWorldId, quint32 gunnerEmpire,
 		const AuPoint& gunSysLoc, float gunRange, DaAtom*& targetAtom, double& targetRange, AuPoint& targetSysLoc)
 {
+	int walk = WalkMode();
+	DaAtomList found;
+	if(WalkFast(this, walk, WalkDefenseTargets, true, found))
+	{
+		DaAtom* fastAtom = targetAtom;
+		double fastRange = targetRange;
+		AuPoint fastLoc = targetSysLoc;
+		for(DaAtomList::const_iterator it = found.cbegin(); it != found.cend(); it++)
+			(*it)->FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, gunnerEmpire, gunSysLoc, gunRange,
+					fastAtom, fastRange, fastLoc);
+		if(walk == 1)
+		{
+			targetAtom = fastAtom;
+			targetRange = fastRange;
+			targetSysLoc = fastLoc;
+			WalkFastCount(false);
+			return;
+		}
+		t_WalkSlow = true;
+		DaAtomList oldSubs;
+		ListNormalSubatoms(oldSubs);
+		oldSubs.FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, gunnerEmpire, gunSysLoc, gunRange,
+				targetAtom, targetRange, targetSysLoc);
+		t_WalkSlow = false;
+		WalkFastCount(fastAtom != targetAtom || (fastAtom && fastRange != targetRange));
+		return;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	subs.FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, gunnerEmpire, gunSysLoc, gunRange, targetAtom,
@@ -7172,6 +7675,39 @@ bool DaAtom::InArenaCannotFireWeapons() const
 	return EnvLocation().Length2() > c_ArenaRingRadius*c_ArenaRingRadius;
 }
 
+namespace
+{
+int TickGateSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_TICK_GATE") ? qEnvironmentVariableIntValue("AU_TICK_GATE") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct TickGateStats
+{
+	quint64								m_Calls = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local TickGateStats t_TickGate;
+
+void TickGateCount(bool mismatch)
+{
+	TickGateStats& s = t_TickGate;
+	s.m_Calls++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "TickGate MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "TickGate mode" << TickGateSetting() << "calls" << s.m_Calls << "mismatches" << s.m_Mismatches;
+		s.m_Calls = 0;
+		s.m_Report.restart();
+	}
+}
+}
+
 bool DaAtom::MustNotTickTock() const
 {
 	if(!(g_Au.m_DebugSwitches & 0x01000000))
@@ -7183,6 +7719,20 @@ bool DaAtom::MustNotTickTock() const
 			return true;
 		if(!DoesQueryEnvironment())
 			return false;
+		int gate = TickGateSetting();
+		if(gate)
+		{
+			const DaCapsule* gateShip = parent->FindParentCapsuleInEnv();
+			bool fast = gateShip && !gateShip->IsDesignDataCacheValid();
+			if(gate == 1)
+			{
+				TickGateCount(false);
+				return fast;
+			}
+			bool slow = (EnvironmentQueryValid() && !IsInCapsule()) ? false : fast;
+			TickGateCount(slow != fast);
+			return slow;
+		}
 		if(EnvironmentQueryValid() && !IsInCapsule())
 			return false;
 		const DaCapsule* ship = parent->FindParentCapsuleInEnv();

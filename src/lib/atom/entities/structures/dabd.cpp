@@ -14,6 +14,8 @@
 #include <QImageReader>
 #include <QMutex>
 #include <QSharedPointer>
+#include <QElapsedTimer>
+#include <atomic>
 //
 #include "auatomchat.h"
 #include "auatomrenderinfo.h"
@@ -8256,6 +8258,207 @@ namespace
 	}
 }
 
+namespace
+{
+int FenceSkipSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_FENCE_SKIP") ? qEnvironmentVariableIntValue("AU_FENCE_SKIP") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct FenceSkipStats
+{
+	quint64								m_Segs = 0;
+	quint64								m_Far = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local FenceSkipStats t_FenceSkip;
+
+void FenceSkipCount(bool outOfReach, bool farHit)
+{
+	FenceSkipStats& s = t_FenceSkip;
+	s.m_Segs++;
+	if(outOfReach)
+		s.m_Far++;
+	if(farHit && s.m_Mismatches++ < 50)
+		qWarning() << "FenceSkip MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "FenceSkip mode" << FenceSkipSetting() << "segs" << s.m_Segs << "far" << s.m_Far << "mismatches" << s.m_Mismatches;
+		s.m_Segs = s.m_Far = 0;
+		s.m_Report.restart();
+	}
+}
+
+double FenceFaceReach(const AuScFaceList& faces, bool alongX)
+{
+	double reach = 0;
+	for(AuScFaceList::const_iterator fi = faces.cbegin(); fi != faces.cend(); fi++)
+	{
+		AuPoint mn, mx;
+		(*fi)->Extents(mn, mx);
+		double y = MAX(fabs(mx.y), fabs(mn.y));
+		double z = MAX(fabs(mx.z), fabs(mn.z));
+		double x = alongX ? MAX(-mn.x, 0.0) : MAX(fabs(mx.x), fabs(mn.x));
+		double r = sqrt(x*x + y*y + z*z);
+		reach = MAX(r, reach);
+	}
+	return reach;
+}
+
+AuPoint FenceFlat(const AuPoint& p, const AuPoint& origin, const AuPoint& up)
+{
+	AuPoint d(p - origin);
+	return d - up * d.Dot(up);
+}
+
+double FenceSegSegDist(const AuPoint& p1, const AuPoint& q1, const AuPoint& p2, const AuPoint& q2)
+{
+	AuPoint d1(q1 - p1), d2(q2 - p2), r(p1 - p2);
+	double a = d1.Dot(d1), e = d2.Dot(d2), f = d2.Dot(r);
+	double s, t;
+	if(a <= .000000000001 && e <= .000000000001)
+		return r.Length();
+	if(a <= .000000000001)
+	{
+		s = 0;
+		t = MAX(MIN(1.0, f / e), 0.0);
+	}
+	else
+	{
+		double c = d1.Dot(r);
+		if(e <= .000000000001)
+		{
+			t = 0;
+			s = MAX(MIN(1.0, -c / a), 0.0);
+		}
+		else
+		{
+			double b = d1.Dot(d2);
+			double denom = a*e - b*b;
+			s = denom > .000000000001 ? MAX(MIN(1.0, (b*f - c*e) / denom), 0.0) : 0.0;
+			t = (b*s + f) / e;
+			if(t < 0)
+			{
+				t = 0;
+				s = MAX(MIN(1.0, -c / a), 0.0);
+			}
+			else if(t > 1)
+			{
+				t = 1;
+				s = MAX(MIN(1.0, (b - c) / a), 0.0);
+			}
+		}
+	}
+	AuPoint c1(p1 + d1 * s), c2(p2 + d2 * t);
+	return (c1 - c2).Length();
+}
+}
+
+namespace
+{
+int FenceHeightSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_FENCE_HEIGHTS") ?
+			qEnvironmentVariableIntValue("AU_FENCE_HEIGHTS") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct FencePostKey
+{
+	AuId								m_World;
+	double								m_X;
+	double								m_Y;
+	double								m_Z;
+
+	bool operator==(const FencePostKey& o) const
+	{
+		return m_World == o.m_World && m_X == o.m_X && m_Y == o.m_Y && m_Z == o.m_Z;
+	}
+};
+
+uint qHash(const FencePostKey& k, uint seed = 0)
+{
+	return ::qHash(k.m_World) ^ ::qHash(k.m_X, seed) ^ (::qHash(k.m_Y, seed) * 31u) ^ (::qHash(k.m_Z, seed) * 131u);
+}
+
+struct FencePostEntry
+{
+	AuPoint								m_Loc;
+	bool								m_Ok = false;
+};
+
+struct FencePostCache
+{
+	QHash<FencePostKey, FencePostEntry>	m_Hash;
+	QElapsedTimer						m_Age;
+	quint64								m_Hits = 0;
+	quint64								m_Misses = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local FencePostCache t_FencePosts;
+
+void FenceHeightCount(FencePostCache& c, bool hit, bool mismatch)
+{
+	if(hit)
+		c.m_Hits++;
+	else
+		c.m_Misses++;
+	if(mismatch && c.m_Mismatches++ < 50)
+		qWarning() << "FenceHeights MISMATCH";
+	if(!c.m_Report.isValid())
+		c.m_Report.start();
+	else if(c.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "FenceHeights mode" << FenceHeightSetting() << "hits" << c.m_Hits << "misses" << c.m_Misses
+			<< "mismatches" << c.m_Mismatches;
+		c.m_Hits = c.m_Misses = 0;
+		c.m_Report.restart();
+	}
+}
+
+void FencePostSurface(const DaWorldLL* world, AuPoint& loc)
+{
+	FencePostCache& c = t_FencePosts;
+	if(!c.m_Age.isValid() || c.m_Age.elapsed() >= 10000 || c.m_Hash.size() > 200000)
+	{
+		c.m_Hash.clear();
+		c.m_Age.start();
+	}
+	FencePostKey key;
+	key.m_World = world->Id();
+	key.m_X = loc.x;
+	key.m_Y = loc.y;
+	key.m_Z = loc.z;
+	QHash<FencePostKey, FencePostEntry>::const_iterator hi = c.m_Hash.constFind(key);
+	if(hi != c.m_Hash.cend() && FenceHeightSetting() == 1)
+	{
+		if((*hi).m_Ok)
+			loc = (*hi).m_Loc;
+		FenceHeightCount(c, true, false);
+		return;
+	}
+	FencePostEntry e;
+	AuGlobeLL ll;
+	e.m_Ok = world->LLOfLoc(ll, loc);
+	if(e.m_Ok)
+		e.m_Loc = world->GetSurfaceLocation(ll);
+	if(hi != c.m_Hash.cend())
+		FenceHeightCount(c, true, (*hi).m_Ok != e.m_Ok || (e.m_Ok && (*hi).m_Loc != e.m_Loc));
+	else
+	{
+		c.m_Hash.insert(key, e);
+		FenceHeightCount(c, false, false);
+	}
+	if(e.m_Ok)
+		loc = e.m_Loc;
+}
+}
+
 bool DaBd::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitLoc, AuPoint& hitNormal, const DaAtom* toWho)
 {
 	if(!IsDesignDataCacheValid())
@@ -8389,11 +8592,51 @@ bool DaBd::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitL
 					if(upost.empty() && usect.empty())
 						continue;	// No barriers.
 
+					int fenceSkip = FenceSkipSetting();
+					double reach = 0;
+					AuPoint flatUp;
+					if(fenceSkip)
+					{
+						double sectReach = FenceFaceReach(usect, true);
+						double postReach = FenceFaceReach(upost, false);
+						reach = MAX(sectReach, postReach);
+						if(!usect.empty())
+						{
+							AuPoint mn, mx;
+							double over = 0;
+							for(AuScFaceList::const_iterator sfi = usect.cbegin(); sfi != usect.cend(); sfi++)
+							{
+								(*sfi)->Extents(mn, mx);
+								over = MAX(mx.x - vsect.Max().x, over);
+							}
+							reach += MAX(over, 0.0);
+						}
+						reach += 2.0;
+						flatUp = -world->GravityDir(woloc);
+						flatUp.Unit();
+					}
 					AuPointArray posts;					// Locations where we have already tested a post.
 					for(AuSegmentArray::iterator si = (*fi).begin(); si != (*fi).end(); si++)
 					{
+						bool farSeg = false;
+						if(fenceSkip)
+						{
+							farSeg = FenceSegSegDist(FenceFlat(woloc, woloc, flatUp), FenceFlat(wnloc, woloc, flatUp),
+									FenceFlat((*si).m_fLoc1, woloc, flatUp), FenceFlat((*si).m_fLoc2, woloc, flatUp)) > reach;
+							if(farSeg && fenceSkip == 1)
+							{
+								FenceSkipCount(true, false);
+								continue;
+							}
+						}
+						bool segHit = false;
 						// On a platform at at fence building, fence segments are already conformant to terrain.
-						if(!onPlatform && IndustryId() != IID_Fence)
+						if(!onPlatform && IndustryId() != IID_Fence && FenceHeightSetting())
+						{
+							FencePostSurface(world, (*si).m_fLoc1);
+							FencePostSurface(world, (*si).m_fLoc2);
+						}
+						else if(!onPlatform && IndustryId() != IID_Fence)
 						{
 							AuGlobeLL postll1;
 							if(world->LLOfLoc(postll1, (*si).m_fLoc1))
@@ -8424,7 +8667,7 @@ bool DaBd::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitL
 
 								// Test for collision with the post.
 								if(post.Sight(woloc, wnloc, wn))
-									hitMe = true;
+									segHit = true;
 							}
 							if(!posts.contains((*si).m_fLoc2))
 							{
@@ -8439,7 +8682,7 @@ bool DaBd::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitL
 
 								// Test for collision with the post.
 								if(post.Sight(woloc, wnloc, wn))
-									hitMe = true;
+									segHit = true;
 							}
 						}
 
@@ -8451,8 +8694,12 @@ bool DaBd::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitL
 
 							// Test for collision with the section.
 							if(sect.Sight(woloc, wnloc, wn))
-								hitMe = true;
+								segHit = true;
 						}
+						if(segHit)
+							hitMe = true;
+						if(fenceSkip)
+							FenceSkipCount(farSeg, farSeg && segHit);
 					}
 				}
 				if(hitMe)
@@ -23190,10 +23437,10 @@ void DaBd::LaunchCosmeticTrips()
 	{
 		if((*pi).m_ToBd != me || (*pi).m_Moved.empty())
 			continue;
-		if(!(*pi).m_Last.IsNull() && now < (*pi).m_Last.AddSecs(300))
+		if(!(*pi).m_Last.IsNull() && now < (*pi).m_Last.AddSecs(600))
 			continue;
 		due.append(QPair<quint64, AuCosmeticPair>(pi.key(), *pi));
-		(*pi).m_Last = now.AddSecs(-240);
+		(*pi).m_Last = now.AddSecs(-540);
 	}
 	s_CosmeticLock.unlock();
 	if(due.isEmpty())
@@ -30036,6 +30283,74 @@ quint32 DaBd::Offices() const
 }
 
 // Spacecraft factory.
+namespace
+{
+int ScReportMemoSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_SC_REPORT_MEMO") ?
+			qEnvironmentVariableIntValue("AU_SC_REPORT_MEMO") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct ScReportMemoCache
+{
+	QHash<quint32, AuScReport>			m_Reports;
+	int									m_Generation = -1;
+	quint64								m_Hits = 0;
+	quint64								m_Builds = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local ScReportMemoCache t_ScReports;
+
+void ScReportMemoCount(ScReportMemoCache& c, bool hit, bool mismatch)
+{
+	if(hit)
+		c.m_Hits++;
+	else
+		c.m_Builds++;
+	if(mismatch && c.m_Mismatches++ < 50)
+		qWarning() << "ScReportMemo MISMATCH";
+	if(!c.m_Report.isValid())
+		c.m_Report.start();
+	else if(c.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "ScReportMemo mode" << ScReportMemoSetting() << "hits" << c.m_Hits << "builds" << c.m_Builds
+			<< "mismatches" << c.m_Mismatches;
+		c.m_Hits = c.m_Builds = 0;
+		c.m_Report.restart();
+	}
+}
+
+bool ScReportMemo(const DgData& sdd, quint32 designId, AuScReport& report)
+{
+	ScReportMemoCache& c = t_ScReports;
+	int generation = g_Au.ScDesignGeneration();
+	if(c.m_Generation != generation || c.m_Reports.size() > 64)
+	{
+		c.m_Reports.clear();
+		c.m_Generation = generation;
+	}
+	QHash<quint32, AuScReport>::const_iterator ri = c.m_Reports.constFind(designId);
+	if(ri != c.m_Reports.cend() && ScReportMemoSetting() == 1)
+	{
+		report = *ri;
+		ScReportMemoCount(c, true, false);
+		return true;
+	}
+	bool has = sdd.ScDesignReport(designId, report);
+	if(ri != c.m_Reports.cend())
+		ScReportMemoCount(c, true, !has || !(*ri == report));
+	else
+	{
+		if(has)
+			c.m_Reports.insert(designId, report);
+		ScReportMemoCount(c, false, false);
+	}
+	return has;
+}
+}
+
 void DaBd::TryToSpawnShip()
 {
 	// Spacecraft must be built with an empire id.
@@ -30074,7 +30389,11 @@ void DaBd::TryToSpawnShip()
 	// Insure that the design is valid. It may not be if the database thread hasn't gotten around to loading it yet.
 	AuScReport shipDesign;
 	const DgData& sdd = g_Au.LockScDesignsForRead();
-	bool hasDesign = sdd.ScDesignReport(m_MakingShip.DesignId(), shipDesign);	// Triggers load of design from db if needed.
+	bool hasDesign;
+	if(ScReportMemoSetting())
+		hasDesign = ScReportMemo(sdd, m_MakingShip.DesignId(), shipDesign);
+	else
+		hasDesign = sdd.ScDesignReport(m_MakingShip.DesignId(), shipDesign);	// Triggers load of design from db if needed.
 	g_Au.UnlockScDesigns();
 	if(hasDesign)
 	{
@@ -40483,6 +40802,52 @@ void DaBd::WorkerOperateTurret()
 	}
 }
 
+namespace
+{
+int BayMemoSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_BAY_MEMO") ? qEnvironmentVariableIntValue("AU_BAY_MEMO") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct BayTargetMemo
+{
+	float								m_FireRange = 0;
+	DaAtom*								m_Atom = 0;
+	double								m_Dist = 0;
+	AuPoint								m_Loc;
+};
+
+struct BayMemoStats
+{
+	quint64								m_Searches = 0;
+	quint64								m_Reused = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local BayMemoStats t_BayMemo;
+
+void BayMemoCount(bool reused, bool mismatch)
+{
+	BayMemoStats& s = t_BayMemo;
+	if(reused)
+		s.m_Reused++;
+	else
+		s.m_Searches++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "BayMemo MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "BayMemo mode" << BayMemoSetting() << "searches" << s.m_Searches << "reused" << s.m_Reused << "mismatches"
+			<< s.m_Mismatches;
+		s.m_Searches = s.m_Reused = 0;
+		s.m_Report.restart();
+	}
+}
+}
+
 void DaBd::WorkerOperateWeapon()
 {
 	DaSolarSystem* myss = FindParentSolarSystem();
@@ -40510,6 +40875,8 @@ void DaBd::WorkerOperateWeapon()
 
 	// Decide which of the operational bays to fire.
 	QList<AuFireBay> baysToFire;
+	int bayMemo = BayMemoSetting();
+	QList<BayTargetMemo> bayTargets;
 	m_DesignLock.lockForRead();
 	for(AuScReportSysVolHash::const_iterator bi = m_Design.WeaponBays().cbegin(); bi != m_Design.WeaponBays().cend() && workers;
 			bi++)
@@ -40589,12 +40956,48 @@ void DaBd::WorkerOperateWeapon()
 			// Not attacking a locked-on target so check all sensor blips.
 			// Noncombatants can only fire at targets at their world.
 			double targetRange = 0;
-			if(IsNoncombatant())
-				world->FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, EmpireId(), EnvLocation(),
-						fireRange, targetAtom, targetRange, targetSysLoc);
+			int memoAt = -1;
+			if(bayMemo)
+			{
+				for(int mi=0; mi<bayTargets.size(); mi++)
+					if(bayTargets[mi].m_FireRange == fireRange)
+					{
+						memoAt = mi;
+						break;
+					}
+			}
+			if(memoAt >= 0 && bayMemo == 1)
+			{
+				targetAtom = bayTargets[memoAt].m_Atom;
+				targetRange = bayTargets[memoAt].m_Dist;
+				targetSysLoc = bayTargets[memoAt].m_Loc;
+				BayMemoCount(true, false);
+			}
 			else
-				myss->FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, EmpireId(), EnvLocation(),
-						fireRange, targetAtom, targetRange, targetSysLoc);
+			{
+				if(IsNoncombatant())
+					world->FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, EmpireId(), EnvLocation(),
+							fireRange, targetAtom, targetRange, targetSysLoc);
+				else
+					myss->FindClosestDefenseBaseTargetRecursive(gunnerDomain, gunnerWorldId, EmpireId(), EnvLocation(),
+							fireRange, targetAtom, targetRange, targetSysLoc);
+				if(bayMemo)
+				{
+					if(memoAt < 0)
+					{
+						BayTargetMemo m;
+						m.m_FireRange = fireRange;
+						m.m_Atom = targetAtom;
+						m.m_Dist = targetRange;
+						m.m_Loc = targetSysLoc;
+						bayTargets.append(m);
+						BayMemoCount(false, false);
+					}
+					else
+						BayMemoCount(false, bayTargets[memoAt].m_Atom != targetAtom ||
+								(targetAtom && bayTargets[memoAt].m_Dist != targetRange));
+				}
+			}
 		}
 		if(targetAtom && ballistic)
 		{

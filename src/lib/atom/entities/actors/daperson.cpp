@@ -23133,18 +23133,39 @@ void DaPerson::ListDesignsRecursive(QSet<quint32>& bdDesigns, QSet<quint32>& scD
 {
 	if(!InDesignEnvironment())
 		return;
+	static const int s_OwnOnly = qEnvironmentVariableIsSet("AU_STUDIO_OWN") ? qEnvironmentVariableIntValue("AU_STUDIO_OWN") : 0;
+	bool ownOnly = s_OwnOnly == 1;
+	int kept = 0, notMine = 0;
 	// Hang onto all finalized designs made by me.
 	const DgData& bdd = g_Au.LockBdDesignsForRead();
 	for(AuBdDesignHash::const_iterator bdi = bdd.m_BdDesigns->cbegin(); bdi != bdd.m_BdDesigns->cend(); bdi++)
 		if(!(*bdi).second.IsDeleted())
+		{
+			bool mine = (*bdi).second.ArchitectId() == Id();
+			if(!mine)
+				notMine++;
+			if(ownOnly && !mine)
+				continue;
 			bdDesigns.insert((*bdi).second.Id());
+			kept++;
+		}
 	g_Au.UnlockBdDesigns();
 
 	const DgData& sdd = g_Au.LockScDesignsForRead();
 	for(AuScDesignHash::const_iterator sci = sdd.m_ScDesigns->cbegin(); sci != sdd.m_ScDesigns->cend(); sci++)
 		if(!(*sci).second.IsDeleted())
+		{
+			bool mine = (*sci).second.ArchitectId() == Id();
+			if(!mine)
+				notMine++;
+			if(ownOnly && !mine)
+				continue;
 			scDesigns.insert((*sci).second.Id());
+			kept++;
+		}
 	g_Au.UnlockScDesigns();
+	if(s_OwnOnly == 1 || s_OwnOnly == 2)
+		qInfo() << "StudioOwn mode" << s_OwnOnly << "person" << Id() << "kept" << kept << "not theirs" << notMine;
 }
 
 void DaPerson::RenderHelmetHUD(AuAtomRenderInfo& ari, bool leftOriented)

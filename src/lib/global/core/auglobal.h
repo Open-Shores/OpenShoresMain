@@ -965,6 +965,16 @@ public:
 		return m_DbChangeGeneration.loadAcquire();
 	}
 
+	inline int ScDesignGeneration() const
+	{
+		return m_ScDesignGeneration.loadAcquire();
+	}
+
+	inline void NextScDesignGeneration()
+	{
+		m_ScDesignGeneration.fetchAndAddOrdered(1);
+	}
+
 	inline void NextDbChangeGeneration()
 	{
 		m_DbChangeGeneration.fetchAndAddOrdered(1);
@@ -972,6 +982,7 @@ public:
 
 private:
 	QAtomicInt							m_DbChangeGeneration;
+	QAtomicInt							m_ScDesignGeneration;
 
 public:
 	virtual void AtomChanged(const AuId& /*id*/)
@@ -2155,6 +2166,7 @@ public:
 	{
 		Q_ASSERT(m_Data);
 		m_rwScDesigns.lockForWrite();
+		m_ScDesignGeneration.fetchAndAddOrdered(1);
 		return *m_Data;
 	}
 

@@ -12,9 +12,20 @@
 #include "autime.h"
 #include "daatom.h"
 
+bool DtTockTransaction::Lazy()
+{
+	static const bool s_Lazy = qEnvironmentVariableIntValue("AU_TOCK_TRANS") == 1;
+	return s_Lazy;
+}
+
+bool DtTockTransaction::Recording()
+{
+	return (g_Au.m_DebugSwitches & 0x01000000) != 0;
+}
+
 void DtTockTransaction::Report(const AuId& atomId) const
 {
-	qDebug() << atomId << "    " << m_What << "at" << m_ElapsedMs << "ms";
+	qDebug() << atomId << "    " << What() << "at" << m_ElapsedMs << "ms";
 }
 
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|

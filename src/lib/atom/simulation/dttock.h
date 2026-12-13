@@ -25,11 +25,13 @@ class DtTockTransaction
 {
 	quint32								m_ElapsedMs;	// Millisecs since tockTime when constructed.
 	QString								m_What;			// What got completed.
+	const char*							m_File;
+	int									m_Line;
 
 public:
 	// 'what' is a brief description of some action that just finished during Tock.
 	// 'tockTime' is the time Tock was called, literally the 'now' time argument of the Tock call.
-	inline DtTockTransaction(const QString& what, const AuTime& tockTime)
+	inline DtTockTransaction(const QString& what, const AuTime& tockTime) : m_File(0), m_Line(0)
 	{
 		m_ElapsedMs = tockTime.ElapsedMSec();
 		m_What = what;
@@ -37,11 +39,20 @@ public:
 
 	// Typical usage when called from Tock:
 	//  tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
-	inline DtTockTransaction(const char* file, int line, const AuTime& tockTime)
+	inline DtTockTransaction(const char* file, int line, const AuTime& tockTime) : m_File(file), m_Line(line)
 	{
+		if(Lazy())
+		{
+			m_ElapsedMs = Recording() ? tockTime.ElapsedMSec() : 0;
+			return;
+		}
 		m_ElapsedMs = tockTime.ElapsedMSec();
 		m_What = QString("%1:line %2").arg(file).arg(line);
 	}
+
+	static bool Lazy();
+
+	static bool Recording();
 
 	inline quint32 ElapsedMs() const
 	{
@@ -50,8 +61,10 @@ public:
 
 	void Report(const AuId& atomId) const;
 
-	inline const QString& What() const
+	inline QString What() const
 	{
+		if(m_What.isEmpty() && m_File)
+			return QString("%1:line %2").arg(m_File).arg(m_Line);
 		return m_What;
 	}
 };

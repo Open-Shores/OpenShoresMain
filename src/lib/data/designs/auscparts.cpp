@@ -53,6 +53,9 @@ AuScFaceList							s_FencePosts[AuScFence::STYLE_Count+1];			// Faces of each st
 AuScFaceList							s_FencePostBarriers[AuScFence::STYLE_Count];	// Faces of post barriers
 AuScFaceList							s_FenceSections[AuScFence::STYLE_Count+1];		// Faces of each style fence section
 AuScFaceList							s_FenceSectionBarriers[AuScFence::STYLE_Count];	// Faces of section barriers 
+bool									s_FencePostBarriersLoaded[AuScFence::STYLE_Count] = {};
+bool									s_FenceSectionsLoaded[AuScFence::STYLE_Count+1] = {};
+bool									s_FenceSectionBarriersLoaded[AuScFence::STYLE_Count] = {};
 AuScPathSeg								s_PathSeg;				// Static constructed path segment for the Null return value.
 
 //static
@@ -831,6 +834,7 @@ void AuScParts::operator<<(QDataStream& in)
 
 void AuScParts::Clear()
 {
+	m_PlanCacheSize.store(-1);
 	for(iterator pi = begin(); pi != end(); pi++)
 		delete *pi;
 	clear();
@@ -27421,7 +27425,7 @@ void AuScFence::FencePostBarrierFaces(STYLE fenceStyle, AuScFaceList& faces)
 	}
 
 	s_FenceLock.lockForRead();
-	if(s_FencePostBarriers[fenceStyle].empty())
+	if(!s_FencePostBarriersLoaded[fenceStyle])
 	{
 		s_FenceLock.unlock();
 		// Load the appropriate post model from a file, based on fence style.
@@ -27477,7 +27481,11 @@ void AuScFence::FencePostBarrierFaces(STYLE fenceStyle, AuScFaceList& faces)
 			return;
 		}
 		s_FenceLock.lockForWrite();
-		fDesign->BarrierFaces(s_FencePostBarriers[fenceStyle], d_GroupPost);
+		if(!s_FencePostBarriersLoaded[fenceStyle])
+		{
+			fDesign->BarrierFaces(s_FencePostBarriers[fenceStyle], d_GroupPost);
+			s_FencePostBarriersLoaded[fenceStyle] = true;
+		}
 		delete fDesign;
 	}
 	faces = s_FencePostBarriers[fenceStyle];
@@ -27494,7 +27502,7 @@ void AuScFence::FenceSectionBarrierFaces(STYLE fenceStyle, AuScFaceList& faces)
 	}
 
 	s_FenceLock.lockForRead();
-	if(s_FenceSectionBarriers[fenceStyle].empty())
+	if(!s_FenceSectionBarriersLoaded[fenceStyle])
 	{
 		s_FenceLock.unlock();
 		// Load the appropriate post model from a file, based on fence style.
@@ -27550,7 +27558,11 @@ void AuScFence::FenceSectionBarrierFaces(STYLE fenceStyle, AuScFaceList& faces)
 			return;
 		}
 		s_FenceLock.lockForWrite();
-		fDesign->BarrierFaces(s_FenceSectionBarriers[fenceStyle], d_GroupSection);
+		if(!s_FenceSectionBarriersLoaded[fenceStyle])
+		{
+			fDesign->BarrierFaces(s_FenceSectionBarriers[fenceStyle], d_GroupSection);
+			s_FenceSectionBarriersLoaded[fenceStyle] = true;
+		}
 		delete fDesign;
 	}
 	faces = s_FenceSectionBarriers[fenceStyle];
@@ -27567,7 +27579,7 @@ void AuScFence::FenceSectionFaces(STYLE fenceStyle, AuScFaceList& faces)
 	}
 
 	s_FenceLock.lockForRead();
-	if(s_FenceSections[fenceStyle].empty())
+	if(!s_FenceSectionsLoaded[fenceStyle])
 	{
 		s_FenceLock.unlock();
 		// Load the appropriate post model from a file, based on fence style.
@@ -27625,7 +27637,11 @@ void AuScFence::FenceSectionFaces(STYLE fenceStyle, AuScFaceList& faces)
 			return;
 		}
 		s_FenceLock.lockForWrite();
-		fDesign->VisibleFaces(s_FenceSections[fenceStyle], d_GroupSection);
+		if(!s_FenceSectionsLoaded[fenceStyle])
+		{
+			fDesign->VisibleFaces(s_FenceSections[fenceStyle], d_GroupSection);
+			s_FenceSectionsLoaded[fenceStyle] = true;
+		}
 		delete fDesign;
 	}
 	faces = s_FenceSections[fenceStyle];
@@ -27968,12 +27984,41 @@ void AuScParts::ExpandPlan()
 
 const AuScOldPlan* AuScParts::OldPlan() const
 {
+	int n = size();
+	if(m_PlanCacheSize.load(std::memory_order_acquire) == n)
+	{
+		const AuScPart* p = m_PlanCachePart.load(std::memory_order_relaxed);
+		if(!p)
+			return 0;
+		const_iterator ci = constFind((quint16)m_PlanCacheKey.load(std::memory_order_relaxed));
+		if(ci != cend() && *ci == p && p->Type() == AuScPart::Part_OldPlan)
+			return !p->IsOmitted() && !((const AuScOldPlan*)p)->IsLooksOnly() ? (const AuScOldPlan*)p : 0;
+	}
+	const AuScOldPlan* found = 0;
+	const AuScPart* first = 0;
+	quint16 firstKey = 0;
+	int plans = 0;
 	for(const_iterator pi = cbegin(); pi != cend(); pi++)
 	{
-		if((*pi)->Type() == AuScPart::Part_OldPlan && !(*pi)->IsOmitted() && !((const AuScOldPlan*)*pi)->IsLooksOnly())
-			return (const AuScOldPlan*)*pi;
+		if((*pi)->Type() != AuScPart::Part_OldPlan)
+			continue;
+		plans++;
+		if(!first)
+		{
+			first = *pi;
+			firstKey = pi.key();
+		}
+		if(!found && !(*pi)->IsOmitted() && !((const AuScOldPlan*)*pi)->IsLooksOnly())
+			found = (const AuScOldPlan*)*pi;
 	}
-	return 0;
+	m_PlanCacheSize.store(-1, std::memory_order_relaxed);
+	if(plans <= 1)
+	{
+		m_PlanCacheKey.store(firstKey, std::memory_order_relaxed);
+		m_PlanCachePart.store(first, std::memory_order_relaxed);
+		m_PlanCacheSize.store(n, std::memory_order_release);
+	}
+	return found;
 }
 
 const AuScOldPlan* AuScParts::LooksPlan() const

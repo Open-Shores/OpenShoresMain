@@ -1752,6 +1752,44 @@ bool DaSc::CheckChildExit(const AuPoint &oldloc, const AuPoint &nuloc, const DaA
 	return !IsInOrOnHull(nuloc);
 }
 
+namespace
+{
+int PeerBoxSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_PEER_BOX") ?
+			qEnvironmentVariableIntValue("AU_PEER_BOX") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct PeerBoxStats
+{
+	quint64								m_Tests = 0;
+	quint64								m_Outside = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local PeerBoxStats t_PeerBox;
+
+void PeerBoxCount(bool outside, bool mismatch)
+{
+	PeerBoxStats& s = t_PeerBox;
+	s.m_Tests++;
+	if(outside)
+		s.m_Outside++;
+	if(mismatch && s.m_Mismatches++ < 50)
+		qWarning() << "PeerBox MISMATCH";
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "PeerBox mode" << PeerBoxSetting() << "tests" << s.m_Tests << "outside" << s.m_Outside
+			<< "mismatches" << s.m_Mismatches;
+		s.m_Tests = s.m_Outside = 0;
+		s.m_Report.restart();
+	}
+}
+}
+
 bool DaSc::CheckPeerJoin(const AuPoint &oldloc, const AuPoint &nuloc, const DaAtom* who)
 {
 	//qDebug() << "DaSc::CheckPeerJoin" << Id() << Name() << "designValid" << IsDesignDataCacheValid()
@@ -1784,6 +1822,27 @@ bool DaSc::CheckPeerJoin(const AuPoint &oldloc, const AuPoint &nuloc, const DaAt
 	tsub = tsub.Inverse();
 
 	AuPoint nloc = tsub.Project(nuloc);						// Get location relative to ship.
+	int peerBox = PeerBoxSetting();
+	if(peerBox && EnvironmentQueryValid() && !InDesignEnvironment())
+	{
+		AuPoint hmin, hmax;
+		m_DesignLock.lockForRead();
+		m_Design.Extents(hmin, hmax);
+		m_DesignLock.unlock();
+		bool outside = false;
+		if(hmax.x > hmin.x || hmax.y > hmin.y || hmax.z > hmin.z)
+		{
+			double pad = 50;
+			outside = nloc.x < hmin.x - pad || nloc.x > hmax.x + pad || nloc.y < hmin.y - pad || nloc.y > hmax.y + pad ||
+					nloc.z < hmin.z - pad || nloc.z > hmax.z + pad;
+		}
+		if(outside && peerBox == 1)
+		{
+			PeerBoxCount(true, false);
+			return false;
+		}
+		PeerBoxCount(outside, outside && IsInOrOnHull(nloc));
+	}
 	if(!IsInOrOnHull(nloc))
 	{
 		//qDebug("nloc not in or on hull");
@@ -5045,6 +5104,129 @@ void DaSc::FilterDestinationLoc(DaAtom* moveAtom, const AuPoint& oldLoc, AuPoint
 	*/
 }
 
+namespace
+{
+struct ScMemoValue
+{
+	double								m_D = 0;
+	AuPoint								m_P;
+	quint16								m_Id = 0;
+	int									m_I = 0;
+	bool								m_B = false;
+	QString								m_S;
+};
+
+struct ScMemoCache
+{
+	QHash<QByteArray, ScMemoValue>		m_Hash;
+	int									m_Generation = -1;
+	quint64								m_Hits = 0;
+	quint64								m_Misses = 0;
+	quint64								m_Flushes = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local ScMemoCache t_ScMemo;
+
+int ScMemoSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_SC_MEMO") ? qEnvironmentVariableIntValue("AU_SC_MEMO") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+int ScMemoMode(const DaSc* sc)
+{
+	int setting = ScMemoSetting();
+	if(!setting)
+		return 0;
+	QHash<const DaSc*, QVarLengthArray<DaDesigner*, 2> >::const_iterator held = t_ScDesignLocks.constFind(sc);
+	if(held == t_ScDesignLocks.cend() || (*held).isEmpty() || (*held).last())
+		return 0;
+	return setting;
+}
+
+inline quint64 ScMemoMix(quint64 x)
+{
+	x += 0x9E3779B97F4A7C15ull;
+	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+	x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+	return x ^ (x >> 31);
+}
+
+inline void ScMemoAdd(QByteArray& key, const AuPoint& p)
+{
+	double v[3] = { p.x, p.y, p.z };
+	key.append((const char*)v, sizeof(v));
+}
+
+QByteArray ScMemoKey(char kind, const AuScDesign* scd, const AuDoorStateHash& doors, const AuLandingGearStateHash& gear,
+		const AuLiftHash& lifts, const AuPoint& loc)
+{
+	quint64 states = ScMemoMix((quint64)doors.size() | ((quint64)gear.m_States.size() << 20) | ((quint64)lifts.size() << 40));
+	for(AuDoorStateHash::const_iterator di = doors.cbegin(); di != doors.cend(); di++)
+		states += ScMemoMix(((quint64)1 << 56) | ((quint64)di.key() << 32) | ((quint64)(*di).PartId() << 16) |
+				((quint64)(quint8)(*di).DoorType() << 8) | (quint64)(*di).State());
+	for(QHash<quint16, quint8>::const_iterator gi = gear.m_States.cbegin(); gi != gear.m_States.cend(); gi++)
+		states += ScMemoMix(((quint64)2 << 56) | ((quint64)gi.key() << 8) | (quint64)(*gi));
+	for(AuLiftHash::const_iterator li = lifts.cbegin(); li != lifts.cend(); li++)
+		states += ScMemoMix(((quint64)3 << 56) ^ ((quint64)li.key() << 32) ^ (quint64)qHash(*li));
+	QByteArray key;
+	key.reserve(112);
+	key.append(kind);
+	quint64 head[3] = { (quint64)(quintptr)scd, (quint64)scd->Id(), states };
+	key.append((const char*)head, sizeof(head));
+	ScMemoAdd(key, loc);
+	return key;
+}
+
+const ScMemoValue* ScMemoFind(const QByteArray& key)
+{
+	ScMemoCache& c = t_ScMemo;
+	int generation = g_Au.ScDesignGeneration();
+	if(generation != c.m_Generation || c.m_Hash.size() > 8192)
+	{
+		if(!c.m_Hash.isEmpty())
+			c.m_Flushes++;
+		c.m_Hash.clear();
+		c.m_Generation = generation;
+	}
+	if(!c.m_Report.isValid())
+		c.m_Report.start();
+	else if(c.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "ScMemo hits" << c.m_Hits << "misses" << c.m_Misses << "flushes" << c.m_Flushes << "mismatches"
+			<< c.m_Mismatches << "held" << c.m_Hash.size();
+		c.m_Hits = c.m_Misses = c.m_Flushes = 0;
+		c.m_Report.restart();
+	}
+	QHash<QByteArray, ScMemoValue>::const_iterator it = c.m_Hash.constFind(key);
+	if(it == c.m_Hash.cend())
+	{
+		c.m_Misses++;
+		return 0;
+	}
+	c.m_Hits++;
+	return &(*it);
+}
+
+void ScMemoStore(const QByteArray& key, const ScMemoValue& fresh, const ScMemoValue* had)
+{
+	ScMemoCache& c = t_ScMemo;
+	if(had)
+	{
+		bool same = memcmp(&had->m_D, &fresh.m_D, sizeof(double)) == 0 && had->m_P.x == fresh.m_P.x &&
+			had->m_P.y == fresh.m_P.y && had->m_P.z == fresh.m_P.z && had->m_Id == fresh.m_Id && had->m_I == fresh.m_I &&
+			had->m_B == fresh.m_B && had->m_S == fresh.m_S;
+		if(same)
+			return;
+		if(c.m_Mismatches++ < 50)
+			qWarning() << "ScMemo MISMATCH kind" << key.at(0) << "had" << had->m_D << had->m_Id << had->m_I << had->m_B << had->m_S
+				<< "fresh" << fresh.m_D << fresh.m_Id << fresh.m_I << fresh.m_B << fresh.m_S;
+	}
+	c.m_Hash.insert(key, fresh);
+}
+}
+
 double DaSc::CeilingHt(const AuPoint& loc, const AuPoint& gravityN, bool isLocInside) const
 {
 	Q_UNUSED(isLocInside);
@@ -5059,7 +5241,29 @@ double DaSc::CeilingHt(const AuPoint& loc, const AuPoint& gravityN, bool isLocIn
 		ceilingHt = (deck + 1) * OldPath::DeckHeight - (loc.z + w.model->frame.cg.z);
 	}
 	else if(scd)
-		ceilingHt = scd->HeightOfCeiling(loc, gravityN, m_DoorStates, m_LandingGearStates, m_Lifts);
+	{
+		int memo = ScMemoMode(this);
+		QByteArray key;
+		const ScMemoValue* had = 0;
+		if(memo)
+		{
+			key = ScMemoKey('C', scd, m_DoorStates, m_LandingGearStates, m_Lifts, loc);
+			ScMemoAdd(key, gravityN);
+			had = ScMemoFind(key);
+		}
+		if(had && memo == 1)
+			ceilingHt = had->m_D;
+		else
+		{
+			ceilingHt = scd->HeightOfCeiling(loc, gravityN, m_DoorStates, m_LandingGearStates, m_Lifts);
+			if(memo)
+			{
+				ScMemoValue fresh;
+				fresh.m_D = ceilingHt;
+				ScMemoStore(key, fresh, had);
+			}
+		}
+	}
 	else
 		ceilingHt = 0;
 	UnlockDesign();
@@ -5094,7 +5298,34 @@ bool DaSc::FloorHt(const AuPoint& loc, const AuPoint& gravityN, double& htAbvFlo
 		}
 		else if(scd)
 		{
-			floorHt = scd->HeightAboveFloor(loc, gravityN, stairNormal, inGravityWell, m_DoorStates, m_LandingGearStates, m_Lifts);
+			int memo = ScMemoMode(this);
+			QByteArray key;
+			const ScMemoValue* had = 0;
+			if(memo)
+			{
+				key = ScMemoKey('F', scd, m_DoorStates, m_LandingGearStates, m_Lifts, loc);
+				ScMemoAdd(key, gravityN);
+				ScMemoAdd(key, stairNormal);
+				had = ScMemoFind(key);
+			}
+			if(had && memo == 1)
+			{
+				floorHt = had->m_D;
+				stairNormal = had->m_P;
+				inGravityWell = had->m_B;
+			}
+			else
+			{
+				floorHt = scd->HeightAboveFloor(loc, gravityN, stairNormal, inGravityWell, m_DoorStates, m_LandingGearStates, m_Lifts);
+				if(memo)
+				{
+					ScMemoValue fresh;
+					fresh.m_D = floorHt;
+					fresh.m_P = stairNormal;
+					fresh.m_B = inGravityWell;
+					ScMemoStore(key, fresh, had);
+				}
+			}
 			if(!stairNormal.IsZero())
 			{
 				onStairs = true;	// To orient vehicles properly to the stairNormal.
@@ -6307,22 +6538,52 @@ quint16 DaSc::InsideRoomType(const AuPoint& loc, ROOMTYPE& roomType, QString& ro
 	}
 	else
 	{
-		roomId = scd->RoomVoidContainingLocLive(loc, .1, m_DoorStates, m_LandingGearStates, m_Lifts);
-		if(roomId)
+		int memo = ScMemoMode(this);
+		QByteArray key;
+		const ScMemoValue* had = 0;
+		if(memo)
 		{
-			a = scd->RoomVoidHoldAccess(roomId);
-			roomName = scd->RoomVoidName(roomId);
+			key = ScMemoKey('R', scd, m_DoorStates, m_LandingGearStates, m_Lifts, loc);
+			had = ScMemoFind(key);
+		}
+		if(had && memo == 1)
+		{
+			roomId = had->m_Id;
+			a = (HOLD_ACCESS)had->m_I;
+			roomName = had->m_S;
+			if(had->m_B)
+				roomType = ROOM_Hull;
 		}
 		else
 		{
-			a = HOLD_Inaccessible;
-			if(scd->IsInsideHull(loc, m_DoorStates, m_LandingGearStates, m_Lifts))
+			bool insideHull = false;
+			roomId = scd->RoomVoidContainingLocLive(loc, .1, m_DoorStates, m_LandingGearStates, m_Lifts);
+			if(roomId)
 			{
-				roomName = AuScPart::GroupNameHull();
-				roomType = ROOM_Hull;
+				a = scd->RoomVoidHoldAccess(roomId);
+				roomName = scd->RoomVoidName(roomId);
 			}
 			else
-				roomName = "";
+			{
+				a = HOLD_Inaccessible;
+				if(scd->IsInsideHull(loc, m_DoorStates, m_LandingGearStates, m_Lifts))
+				{
+					roomName = AuScPart::GroupNameHull();
+					roomType = ROOM_Hull;
+					insideHull = true;
+				}
+				else
+					roomName = "";
+			}
+			if(memo)
+			{
+				ScMemoValue fresh;
+				fresh.m_Id = roomId;
+				fresh.m_I = (int)a;
+				fresh.m_S = roomName;
+				fresh.m_B = insideHull;
+				ScMemoStore(key, fresh, had);
+			}
 		}
 	}
 	UnlockDesign();
@@ -6391,7 +6652,35 @@ bool DaSc::InsideRoomType(const AuPoint& loc, bool getRoomUp, quint16& roomId, R
 			gravityN = AuPoint(0,0,1);
 	}
 	else if(scd)
-		htAbvFloor = scd->RoomVoidHeightAboveFloor(roomId, loc, getRoomUp, gravityN, m_Lifts);	// Height above room void floor.
+	{
+		int memo = ScMemoMode(this);
+		QByteArray key;
+		const ScMemoValue* had = 0;
+		if(memo)
+		{
+			key = ScMemoKey('H', scd, m_DoorStates, m_LandingGearStates, m_Lifts, loc);
+			ScMemoAdd(key, gravityN);
+			key.append((char)(getRoomUp ? 1 : 0));
+			key.append((const char*)&roomId, sizeof(roomId));
+			had = ScMemoFind(key);
+		}
+		if(had && memo == 1)
+		{
+			htAbvFloor = had->m_D;
+			gravityN = had->m_P;
+		}
+		else
+		{
+			htAbvFloor = scd->RoomVoidHeightAboveFloor(roomId, loc, getRoomUp, gravityN, m_Lifts);	// Height above room void floor.
+			if(memo)
+			{
+				ScMemoValue fresh;
+				fresh.m_D = htAbvFloor;
+				fresh.m_P = gravityN;
+				ScMemoStore(key, fresh, had);
+			}
+		}
+	}
 	else
 		htAbvFloor = 0;
 	UnlockDesign();

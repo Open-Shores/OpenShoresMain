@@ -16,6 +16,7 @@
 #include "daperson.h"
 #include "dasolarsystem.h"
 #include "dauniverse.h"
+#include <QVarLengthArray>
 
 AuEther::AuEther(const QString& name)
 {
@@ -1296,6 +1297,51 @@ void AuEther::ListSubatomsRecursive(const AuId& parentId, DaAtomList& subatoms) 
 	m_HashLock.lockForRead();
 	ListSubatomsRecursiveLocked(parentId, subatoms);
 	m_HashLock.unlock();
+}
+
+bool AuEther::WalkNormalSubatoms(const AuId& parentId, int (*classify)(const DaAtom*), bool skipInstance,
+		DaAtomList& found) const
+{
+	m_HashLock.lockForRead();
+	bool ok = WalkNormalSubatomsLocked(parentId, classify, skipInstance, found);
+	m_HashLock.unlock();
+	return ok;
+}
+
+bool AuEther::WalkNormalSubatomsLocked(const AuId& parentId, int (*classify)(const DaAtom*), bool skipInstance,
+		DaAtomList& found) const
+{
+	QHash<AuId, QReadWriteLock*>::iterator li = m_SubatomLocks.find(parentId);
+	if(li == m_SubatomLocks.end())
+		return true;
+	QVarLengthArray<DaAtom*, 64> subs;
+	(*li)->lockForRead();
+	QMultiHash<AuId, AuAtomSet*>::const_iterator si = m_Subatoms.find(parentId);
+	if(si != m_Subatoms.cend())
+	{
+		for(AuAtomSet::const_iterator ai = (*si)->cbegin(); ai != (*si)->cend(); ai++)
+			if((*ai)->IsNormal())
+				subs.append(*ai);
+	}
+	(*li)->unlock();
+	for(int i=0; i<subs.size(); i++)
+	{
+		DaAtom* atom = subs[i];
+		if(!atom->IsNormal())
+			continue;
+		if(skipInstance && atom->IsInstanceUniverse())
+			continue;
+		if(atom->Ether() != this)
+			return false;
+		int how = classify(atom);
+		if(how & 1)
+			found.append(atom);
+		if((how & 2) && !WalkNormalSubatomsLocked(atom->Id(), classify, skipInstance, found))
+			return false;
+		if(how & 4)
+			found.append(atom);
+	}
+	return true;
 }
 
 void AuEther::ListNormalSubatomsRecursive(const AuId& parentId, DaAtomList& subatoms) const

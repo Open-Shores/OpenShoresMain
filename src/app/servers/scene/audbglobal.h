@@ -17,6 +17,7 @@
 #include "austory.h"
 #include <QList>
 #include <QMutex>
+#include <QSet>
 
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
@@ -664,6 +665,7 @@ public:
 													// m_DeletedAtomIds, and m_DepartedAtoms.
 	AuIdList				m_AddedAtomIds;			// Atoms that have been added.
 	AuIdList				m_ChangedAtomIds;		// Atoms that have been changed.
+	QSet<AuId>				m_ChangedAtomSet;
 	AuIdList				m_DeletedAtomIds;		// Atoms that have been deleted.
 	AuIdList				m_DepartedAtoms;		// Atoms that have departed this server.
 	bool					m_HasCriticalUpdates;	// true requires db update asap

@@ -1143,6 +1143,7 @@ public:
 	// accurate result, especially when I am moving through a solar system aboard a spacecraft.
 	// This is slightly faster than Distance( because it performs one less square root calculation to determine the final distance.
 	double DistanceToAtom2(const DaAtom* otherAtom, const DaAtom* knownCommonParent) const;
+	double FullDistanceToAtom2(const DaAtom* otherAtom, const DaAtom* knownCommonParent) const;
 
 	// On the client, the read/write lock is not needed because multiple threads aren't hitting me.
 	inline const AuEffectArray* EffectsOnClient() const
@@ -4590,6 +4591,28 @@ AUATOM_DLL double AuCreatureDrawDistanceFt();
 AUATOM_DLL bool AuSceneAtomAboard(const DaAtom* atom, const DaAtom* sceneAtom);
 AUATOM_DLL bool AuContentHiddenInRoom();
 AUATOM_DLL void AuSetContentHiddenInRoom(bool hidden);
+
+class AUATOM_DLL DaSceneDistanceHint
+{
+public:
+	DaSceneDistanceHint(const DaAtom* section, const DaAtom* scene);
+	~DaSceneDistanceHint();
+
+	static int Mode();
+	static bool Distance2(const DaAtom* atom, const DaAtom* other, bool fresh, double& d2);
+
+private:
+	Q_DISABLE_COPY(DaSceneDistanceHint)
+	enum { c_MaxPath = 16 };
+	const DaAtom*						m_Section;
+	const DaAtom*						m_Scene;
+	const DaAtom*						m_Path[c_MaxPath];
+	int									m_PathLen;
+	AuPoint								m_SceneLoc;
+	DaSceneDistanceHint*				m_Prev;
+	bool								m_Registered;
+	bool								m_Valid;
+};
 
 class DqAtomLoc
 {

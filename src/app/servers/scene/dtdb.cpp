@@ -1898,6 +1898,7 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 	g_AuDb.m_AddedAtomIds.clear();
 	AuIdList changedAtomIds(g_AuDb.m_ChangedAtomIds);
 	g_AuDb.m_ChangedAtomIds.clear();
+	g_AuDb.m_ChangedAtomSet.clear();
 	AuIdList deletedAtomIds(g_AuDb.m_DeletedAtomIds);
 	g_AuDb.m_DeletedAtomIds.clear();
 	AuIdList departedAtoms(g_AuDb.m_DepartedAtoms);

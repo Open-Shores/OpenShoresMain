@@ -6681,6 +6681,7 @@ void DaWorldRingSection::ListSceneSubatoms(const DaPerson *pSceneAtom, const AuP
 	ListNormalSubatoms(subs);
 	if(pSceneAtom->FindParentPlanetInEnv() == this)
 	{
+		DaSceneDistanceHint sceneHint(this, pSceneAtom);
 		// Scene atom is AT this planet.
 		if(pSceneAtom->IsInAtmosphere())
 		{
