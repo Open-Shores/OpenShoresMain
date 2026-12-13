@@ -754,22 +754,25 @@ void AuScParts::operator>>(QDataStream& out) const
 
 	out << c;
 
-	for(const_iterator si = cbegin(); si != cend(); si++)
+	QList<quint16> ids(keys());
+	std::sort(ids.begin(), ids.end());
+	for(QList<quint16>::const_iterator ii = ids.cbegin(); ii != ids.cend(); ii++)
 	{
-		if(m_Generated.contains(si.key()))
+		if(m_Generated.contains(*ii))
 			continue;
-		out << si.key();
-		out << (quint8)(*si)->Type();
-		const AuScStatePart* refilled = m_Refilled.contains(si.key()) ? dynamic_cast<const AuScStatePart*>(*si) : 0;
+		AuScPart* part = value(*ii);
+		out << *ii;
+		out << (quint8)part->Type();
+		const AuScStatePart* refilled = m_Refilled.contains(*ii) ? dynamic_cast<const AuScStatePart*>(part) : 0;
 		if(refilled && refilled->HasStateFaces())
 		{
-			AuScPart* bare = (*si)->Clone();
+			AuScPart* bare = part->Clone();
 			((AuScStatePart*)bare)->StripStateMeshes();
 			out << *bare;
 			delete bare;
 			continue;
 		}
-		out << *(*si);
+		out << *part;
 	}
 }
 

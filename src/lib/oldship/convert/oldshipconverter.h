@@ -103,7 +103,7 @@ protected:
 	virtual QString RoomTypeName(int type) const;
 	virtual void VoidProperties(AuScRoomVoid& v, const RoomData& rd, bool doorway) const;
 	virtual double HullOpeningReach(int roomType) const;
-	virtual quint64 MemoryLimit() const { return 28000000; }
+	virtual quint64 MemoryLimit() const;
 	virtual void GiveBayVolume(quint16 part);
 	virtual double WallSolidDepth() const { return WallDepth; }
 	virtual double HullVoidDrop(int deck) const { Q_UNUSED(deck); return 0.0; }

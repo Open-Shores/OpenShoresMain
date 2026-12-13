@@ -8,6 +8,7 @@
 #include "auapp.h"
 //
 #include "auatommanager.h"
+#include "aubpv2.h"
 #include "auclientglobal.h"
 #include "auclientinterface.h"
 #include "aucomm.h"
@@ -5372,6 +5373,7 @@ void AuApp::DesignerPartUpdate(quint16 partId, const AuScPart& part)
 bool AuApp::DesignerLoadedFromFile(AuDesign& design)
 {
 	bool sizeOk = true;
+	design.RepairTexturePalette();
 	if(IsSingleUserMode())
 	{
 		m_I->DesignerLoadedFromFile(design);
@@ -5383,8 +5385,9 @@ bool AuApp::DesignerLoadedFromFile(AuDesign& design)
 		QDataStream out(&ba, QIODevice::WriteOnly);
 		out.setVersion(QDataStream::Qt_4_1);
 		out << (quint8)DtChatChannelPacket::PD_ScLoaded;
+		AuBpV2::WorkerScope sizeWorker;
 		QByteArray bac(qCompress(design.Pack()));
-		if(bac.size() > (int)design.CompressedSizeLimit())
+		if(!AuBpV2::CheckSize(design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 		{
 			bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 			sizeOk = false;
@@ -7262,7 +7265,7 @@ bool AuApp::DesignerSetPreview(quint8 previewType, quint32 genSeed)
 		{
 			// I must send the design so the server does not have to call RefreshObstructions.
 			QByteArray bac(qCompress(design->Pack()));
-			if(bac.size() > (int)design->CompressedSizeLimit())
+			if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 			{
 				bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 				sizeOk = false;
@@ -7492,7 +7495,7 @@ bool AuApp::DesignerLibrarySave(AuDesign* design)
 			out << (quint8)DtChatChannelPacket::PD_ScLibrary;
 			out << (quint8)0;											// Storing a design.
 			QByteArray bac(qCompress(design->Pack()));
-			if(bac.size() > (int)design->CompressedSizeLimit())
+			if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 			{
 				bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 				sizeOk = false;
@@ -7508,7 +7511,7 @@ bool AuApp::DesignerLibrarySave(AuDesign* design)
 			out << (quint8)DtChatChannelPacket::PD_BdLibrary;
 			out << (quint8)0;											// Storing a design.
 			QByteArray bac(qCompress(design->Pack()));
-			if(bac.size() > (int)design->CompressedSizeLimit())
+			if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 			{
 				bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 				sizeOk = false;
@@ -7617,7 +7620,7 @@ bool AuApp::DesignerLibraryFinalizeAssembly(AuDesign* design)
 			out << (quint8)DtChatChannelPacket::PD_ScLibrary;
 			out << (quint8)3;											// Storing a finalized assembly.
 			QByteArray bac(qCompress(design->Pack()));
-			if(bac.size() > (int)design->CompressedSizeLimit())
+			if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 			{
 				bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 				sizeOk = false;
@@ -7633,7 +7636,7 @@ bool AuApp::DesignerLibraryFinalizeAssembly(AuDesign* design)
 			out << (quint8)DtChatChannelPacket::PD_BdLibrary;
 			out << (quint8)3;											// Storing a finalized assembly.
 			QByteArray bac(qCompress(design->Pack()));
-			if(bac.size() > (int)design->CompressedSizeLimit())
+			if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 			{
 				bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 				sizeOk = false;
@@ -7683,7 +7686,7 @@ bool AuApp::DesignerLibraryFinalizeDesign(AuDesign* design, quint32 designId)
 				out << (quint8)7;											// Storing a finalized spacecraft design.
 				out << designId;
 				QByteArray bac(qCompress(design->Pack()));
-				if(bac.size() > (int)design->CompressedSizeLimit())
+				if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 				{
 					bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 					sizeOk = false;
@@ -7700,7 +7703,7 @@ bool AuApp::DesignerLibraryFinalizeDesign(AuDesign* design, quint32 designId)
 				out << (quint8)5;											// Storing a finalized bd design.
 				out << designId;
 				QByteArray bac(qCompress(design->Pack()));
-				if(bac.size() > (int)design->CompressedSizeLimit())
+				if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 				{
 					bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 					sizeOk = false;
@@ -7719,7 +7722,7 @@ bool AuApp::DesignerLibraryFinalizeDesign(AuDesign* design, quint32 designId)
 				out << (quint8)DtChatChannelPacket::PD_ScLibrary;
 				out << (quint8)4;											// Storing a finalized spacecraft design.
 				QByteArray bac(qCompress(design->Pack()));
-				if(bac.size() > (int)design->CompressedSizeLimit())
+				if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 				{
 					bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 					sizeOk = false;
@@ -7735,7 +7738,7 @@ bool AuApp::DesignerLibraryFinalizeDesign(AuDesign* design, quint32 designId)
 				out << (quint8)DtChatChannelPacket::PD_BdLibrary;
 				out << (quint8)4;											// Storing a finalized bd design.
 				QByteArray bac(qCompress(design->Pack()));
-				if(bac.size() > (int)design->CompressedSizeLimit())
+				if(!AuBpV2::CheckSize(*design, AuBpV2::ActiveRule(), bac.size()).m_Ok)
 				{
 					bac = qCompress(QByteArray());	// Send nothing when the compressed data is too large.
 					sizeOk = false;

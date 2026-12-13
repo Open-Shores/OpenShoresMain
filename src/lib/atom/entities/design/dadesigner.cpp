@@ -1378,14 +1378,17 @@ void DaDesigner::Insert(QSqlDatabase& db) const
 	else if(m_Design)
 	{
 		QByteArray ba(m_Design->Pack());
+		qint64 cap = (qint64)m_Design->CompressedSizeLimit() * 2;
+		m_EnvLock.unlock();
 		QByteArray bac(qCompress(ba));
-		if(bac.size() > (int)m_Design->CompressedSizeLimit())
+		if(bac.size() > cap)
 		{
 			// Store nothing when the size is too large.
+			qWarning("DaDesigner::Insert %u %s design %d bytes over %lld, stored empty.", Id().GetID(), qPrintable(Name()),
+					bac.size(), cap);
 			ba.clear();
 			bac = qCompress(ba);
 		}
-		m_EnvLock.unlock();
 		qa.addBindValue(bac);
 	}
 	else
@@ -1417,7 +1420,7 @@ void DaDesigner::Update(QSqlDatabase& db) const
 	QString sq;
 	sq = QString("UPDATE a_Designer SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, rotZ=?, "
 				"timeModified=?, timeTock=?, timeDeath=?, archid=?, ownerid=?, "
-				"design=?, modified=?, archname=?, designMode=?, viewOnly=? "
+				"design=COALESCE(?,design), modified=?, archname=?, designMode=?, viewOnly=? "
 				"WHERE id=%2;").arg(Id().GetID());
 	QSqlQuery qa(QString(), db);
 	qa.prepare(sq);
@@ -1445,15 +1448,17 @@ void DaDesigner::Update(QSqlDatabase& db) const
 	if(m_Design)
 	{
 		QByteArray ba(m_Design->Pack());
-		QByteArray bac(qCompress(ba));
-		if(bac.size() > (int)m_Design->CompressedSizeLimit())
-		{
-			// Store nothing when the size is too large.
-			ba.clear();
-			bac = qCompress(ba);
-		}
+		qint64 cap = (qint64)m_Design->CompressedSizeLimit() * 2;
 		m_EnvLock.unlock();
-		qa.addBindValue(bac);
+		QByteArray bac(qCompress(ba));
+		if(bac.size() > cap)
+		{
+			qWarning("DaDesigner::Update %u %s design %d bytes over %lld, kept the stored copy.", Id().GetID(),
+					qPrintable(Name()), bac.size(), cap);
+			qa.addBindValue(QVariant(QVariant::ByteArray));
+		}
+		else
+			qa.addBindValue(bac);
 	}
 	else
 	{
@@ -1858,6 +1863,7 @@ bool DaDesigner::LoadedFromFile(const AuDesign& design)
 		m_Preview = 0;
 	}
 	m_Design = design.Clone();
+	m_Design->RepairTexturePalette();
 	m_Design->SetId(0);											// Ignore whatever id got loaded from the file.
 	m_Design->SetState(AuDesign::Edit);							// Load from file in Edit state.
 	m_DesignChangeTimes.clear();

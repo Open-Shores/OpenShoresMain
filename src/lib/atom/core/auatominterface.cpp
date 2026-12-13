@@ -454,6 +454,7 @@ void AuAtomInterface::DesignerPartUpdate(quint16 partId, const AuScPart& part)
 
 void AuAtomInterface::DesignerLoadedFromFile(AuDesign& design)
 {
+	design.RepairTexturePalette();
 	DaPerson* person = LockAvatar();
 	if(person)
 	{
@@ -6875,6 +6876,7 @@ void AuAtomInterface::DesignerArchitectFinalizeScDesign(AuScDesign& design, quin
 	if(design.Thumbnail().width() > AuDesign::ThumbnailMax() || design.Thumbnail().height() > AuDesign::ThumbnailMax())
 		design.SetThumbnail(design.Thumbnail().scaled(AuDesign::ThumbnailMax(), AuDesign::ThumbnailMax(), Qt::KeepAspectRatio,
 				Qt::SmoothTransformation));
+	design.RepairTexturePalette();
 
 	AuCommThought msg(QObject::tr("Spacecraft blueprint %1 received. Verifying...").arg(design.Name()), personId, personName);
 	g_Au.SendAtomChat(msg);
@@ -8058,6 +8060,7 @@ void AuAtomInterface::DesignerArchitectFinalizeBdDesign(AuBdDesign& design, QSet
 	if(design.Thumbnail().width() > AuDesign::ThumbnailMax() || design.Thumbnail().height() > AuDesign::ThumbnailMax())
 		design.SetThumbnail(design.Thumbnail().scaled(AuDesign::ThumbnailMax(), AuDesign::ThumbnailMax(), Qt::KeepAspectRatio,
 				Qt::SmoothTransformation));
+	design.RepairTexturePalette();
 
 	AuCommThought msg(QObject::tr("Building blueprint %1 received. Verifying...").arg(design.Name()), personId, personName);
 	g_Au.SendAtomChat(msg);

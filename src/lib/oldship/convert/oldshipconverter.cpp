@@ -2,7 +2,9 @@
 
 #include "oldshipconverter.h"
 
+#include "aubpv2.h"
 #include "audef.h"
+#include "auscreport.h"
 #include "autexturelib.h"
 #include <cmath>
 
@@ -554,16 +556,20 @@ bool Converter::CheckSize()
 {
 	quint64 memory = m_Design.MemoryUsage();
 	quint64 memoryLimit = MemoryLimit();
-	int packed = qCompress(m_Design.Pack()).size();
-	int packedLimit = (int)m_Design.CompressedSizeLimit();
+	AuBpV2::SizeCheck packed(AuBpV2::CheckSize(m_Design, AuBpV2::ActiveRule()));
 	Log(QString(LogSize) + QObject::tr(" %L1 bytes in memory (limit %L2), %L3 bytes compressed (limit %L4).").arg(memory)
-			.arg(memoryLimit).arg(packed).arg(packedLimit));
-	if(memory > memoryLimit || packed > packedLimit)
+			.arg(memoryLimit).arg(packed.m_Shown).arg(packed.m_ShownLimit));
+	if(memory > memoryLimit || !packed.m_Ok)
 	{
 		Log(QString(LogTooBig) + QObject::tr(": The blueprint exceeds the size limit."));
 		return false;
 	}
 	return true;
+}
+
+quint64 Converter::MemoryLimit() const
+{
+	return AuScReport::SizeLimit();
 }
 
 }

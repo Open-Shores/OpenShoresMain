@@ -8,6 +8,7 @@
 #include "auscfinalizedlg.h"
 //
 #include "auapp.h"
+#include "aubpv2.h"
 #include "audesign.h"
 #include "auglobal.h"
 #include "auframe.h"
@@ -267,7 +268,11 @@ void AuScFinalizeDlg::DoAssembly()
 
 	// Finalize the assembly.
 	QStringList msgs;
-	bool ok = m_Design->FinalizeAssembly(msgs);
+	bool ok;
+	{
+		AuBpV2::WorkerScope sizeWorker;
+		ok = m_Design->FinalizeAssembly(msgs);
+	}
 
 	// Show the result.
 	QString result;
@@ -344,7 +349,11 @@ void AuScFinalizeDlg::DoSpacecraft()
 
 	// Finalize the design.
 	QStringList msgs;
-	bool ok = m_Design->FinalizeDesign(msgs, progress);
+	bool ok;
+	{
+		AuBpV2::WorkerScope sizeWorker;
+		ok = m_Design->FinalizeDesign(msgs, progress);
+	}
 	if(progress.wasCanceled())
 		msgs.append(tr("Finalize canceled."));
 
