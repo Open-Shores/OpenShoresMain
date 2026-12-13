@@ -535,7 +535,7 @@ void AuGlobal::Init(MODE mode, const QString& appName, const QString& company, D
 	m_EnablePirateEncounters = true;
 	m_EnableReportOfficers = true;
 	m_EnableCityCitizens = true;
-	m_EnableVekTar = false;
+	m_EnableVekTar = true;
 	m_EnableSensorScanByCity = true;
 	m_EnableSensorScanByShip = true;
 	m_EnableSensorScanByStation = true;

@@ -5524,13 +5524,19 @@ int DaSolarSystem::VekTarEncounterSpawn(DaVessel* victim, VEKTAR_ZONE zone, int 
 	AuEther* ether = Ether();
 	if(!ether)
 		return -13;
-	double range = victim->SensorRange();
-	if(range < FeetPerMoonOrbit())
-		range = FeetPerMoonOrbit();
+	double range = victim->SensorRange() * 0.8;
+	if(range < FeetPerMeter() * 3000)
+		range = FeetPerMeter() * 3000;
 	else if(range > FeetPerSolarSystem())
 		range = FeetPerSolarSystem();
-	AuPoint encLoc = victim->EnvLocation() + AuParticleSystem::GetRandomVector() * range;
-	if(!IsInSystem(encLoc))
+	AuPoint encLoc;
+	bool inSystem = false;
+	for(int attempt = 0; attempt < 8 && !inSystem; attempt++)
+	{
+		encLoc = victim->EnvLocation() + AuParticleSystem::GetRandomVector() * range;
+		inSystem = IsInSystem(encLoc);
+	}
+	if(!inSystem)
 		return -13;
 
 	const DgData& gd = g_Au.LockDataForRead();

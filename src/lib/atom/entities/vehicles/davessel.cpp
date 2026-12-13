@@ -14584,6 +14584,177 @@ const DaAtom* DaVessel::FindClosestMissileTarget(const AuId& launcherId, int mis
 	return bestAtom;
 }
 
+namespace
+{
+int WarpStopSetting()
+{
+	static int s_Setting = qEnvironmentVariableIsSet("AU_WARP_STOP") ? qEnvironmentVariableIntValue("AU_WARP_STOP") : 0;
+	return s_Setting == 1 ? 1 : 0;
+}
+
+struct WarpStopState
+{
+	const DaVessel*						m_Ship = 0;
+	AuPoint								m_Center;
+	double								m_Rule = 0;
+	double								m_Radius = 0;
+	double								m_Sec = 0;
+	double								m_Cut = -1;
+	AuId								m_TargetId;
+	QString								m_TargetName;
+};
+thread_local WarpStopState t_WarpStop;
+
+double WarpStopReach(const AuPoint& rel, const AuPoint& dir, double radius, double step)
+{
+	double along = rel.Dot(dir);
+	if(along >= 0)
+		return step;
+	double outside = rel.Length2() - radius*radius;
+	if(outside <= 0)
+		return 0;
+	double disc = along*along - outside;
+	if(disc < 0)
+		return step;
+	double entry = -along - sqrt(disc);
+	return entry < step ? entry : step;
+}
+
+double WarpStopArrivalRadius(const DaVessel* ship, const DaSolarSystem* system)
+{
+	AuPoint destOffset;
+	AuMissionOrder::TYPE destOrder;
+	if(!ship->IsOnAMission() || ship->MissionDestination(destOrder, destOffset) != system)
+		return 0;
+	if(destOrder == AuMissionOrder::Follow || destOrder == AuMissionOrder::PatrolWormholes)
+		return 0;
+	if(destOrder != AuMissionOrder::GoToSystemDirect && destOrder != AuMissionOrder::GoToSystemDirect_Deprecated)
+	{
+		const DaStar* star = system->FindPrimaryStar();
+		if(!star || destOffset.Length2() > star->Radius()*star->Radius())
+			return 0;
+	}
+	double rule = system->ActualRadius() + FeetPerOrbit();
+	return rule < FeetPerSolarSystem()/2 ? rule : FeetPerSolarSystem()/2;
+}
+
+bool WarpStopCrossing(const DaVessel* ship, const DaSolarSystem* system, const AuPoint& loc, double reach,
+		WarpStopState& st)
+{
+	const DeWaypoint* wp = ship->LockWaypoint(0);
+	AuId wpSystem;
+	if(wp)
+		wpSystem = wp->m_idSystem;
+	ship->UnlockWaypoint();
+	if(wpSystem.IsNull() || system->Is(wpSystem))
+		return false;
+	AuEther* ether = ship->Ether();
+	const DaSolarSystem* dest = ether ? dynamic_cast<const DaSolarSystem*>(ether->FindNormalAtom(wpSystem)) : 0;
+	if(!dest)
+		return false;
+	AuPoint pc = dest->Location() - system->Location();
+	if(dest->ParentId() != system->ParentId())
+	{
+		const DaAtom* destSector = dest->Parent();
+		const DaAtom* sector = system->Parent();
+		if(!destSector || !sector)
+			return false;
+		pc += destSector->Location() - sector->Location();
+	}
+	AuMatrix4x4 sysRot;
+	sysRot.Rotate(system->Rotation());
+	st.m_Center = sysRot.UnProject(pc * FeetPerParsec());
+	if(loc.Distance2(st.m_Center) >= reach*reach)
+		return false;
+	double rule = FeetPerSolarSystem()/2;
+	if(!ship->MissionOrderIsStarTravelOrder())
+		rule = FeetPerSolarSystem()/4;
+	else if(ship->MissionOrderType() != AuMissionOrder::GoToCoordinate && !dest->NameKnownTo(ship->EmpireId()).isEmpty())
+	{
+		double edge = dest->ActualRadius() + FeetPerOrbit()*2;
+		if(edge < rule)
+			rule = edge;
+	}
+	st.m_Rule = rule;
+	st.m_TargetId = dest->Id();
+	st.m_TargetName = dest->Name();
+	return true;
+}
+
+bool WarpStopArm(const DaVessel* ship, const AuElapsedTimer& last, WarpStopState& saved)
+{
+	if(!WarpStopSetting() || g_Au.IsSceneClient() || !ship->HasWarpFTLDrive())
+		return false;
+	quint16 drive = ship->FTLWarpDrive();
+	if(!ship->IsFTLDriveHot(drive) || ship->IsInTow() || ship->InArena() || ship->InDesignEnvironment())
+		return false;
+	if(!ship->IsPilotMannedByAI() || ship->IsPilotMannedByPerson())
+		return false;
+	const DaSolarSystem* system = dynamic_cast<const DaSolarSystem*>(ship->FindEnvironmentAtom());
+	if(!system)
+		return false;
+	qint64 ms = last.elapsed();
+	if(ms < 0)
+		ms = 1;
+	if(ms > 500)
+		return false;
+	WarpStopState st;
+	st.m_Ship = ship;
+	st.m_Sec = ms / 1000.;
+	double reach = FeetPerSolarSystem()/2 + (ship->FTLDriveSetting(drive) + 1) * SpeedOfWarp() * st.m_Sec * 2;
+	AuPoint loc = ship->EnvLocation();
+	if(loc.Length2() < reach*reach)
+		st.m_Rule = WarpStopArrivalRadius(ship, system);
+	if(st.m_Rule > 0)
+	{
+		st.m_TargetId = system->Id();
+		st.m_TargetName = system->Name();
+	}
+	else if(!WarpStopCrossing(ship, system, loc, reach, st))
+		return false;
+	st.m_Radius = st.m_Rule - 1000*FeetPerMeter();
+	if(st.m_Radius <= 0)
+		return false;
+	saved = t_WarpStop;
+	t_WarpStop = st;
+	return true;
+}
+
+double WarpStopSpeed(const DaVessel* ship, double speed)
+{
+	AuPoint dir = ship->EnvTransform().ProjectVector(AuPoint(0, 1, 0));
+	if(dir.IsFuzzyZero())
+		return speed;
+	dir.Unit();
+	AuPoint rel = ship->EnvLocation() - t_WarpStop.m_Center;
+	double step = speed * t_WarpStop.m_Sec;
+	double reach = WarpStopReach(rel, dir, t_WarpStop.m_Radius, step);
+	if(reach >= step)
+		return speed;
+	t_WarpStop.m_Cut = step - reach;
+	return reach / t_WarpStop.m_Sec;
+}
+
+void WarpStopFinish(DaVessel* ship, const WarpStopState& saved)
+{
+	WarpStopState done = t_WarpStop;
+	t_WarpStop = saved;
+	if(done.m_Cut < 0 || !ship->IsNormal())
+		return;
+	quint16 drive = ship->FTLWarpDrive();
+	if(!ship->IsFTLDriveHot(drive))
+		return;
+	int warp = ship->FTLDriveSetting(drive) + 1;
+	ship->DischargeFTLDrive(drive);
+	const DaAtom* env = ship->FindEnvironmentAtom();
+	qInfo() << "DaVessel::TickMovement warp stop" << ship->Id() << ship->Name()
+		<< "in" << (env ? env->Id() : AuId()) << (env ? env->Name() : QString())
+		<< "target" << done.m_TargetId << done.m_TargetName
+		<< "distance" << (qint64)(ship->EnvLocation() - done.m_Center).Length() << "radius" << (qint64)done.m_Rule
+		<< "warp" << warp << "cut" << (qint64)done.m_Cut;
+}
+}
+
 void DaVessel::FilterFinalMoveVector(AuPoint& vector) const
 {
 	bool warping = false;
@@ -14629,6 +14800,8 @@ void DaVessel::FilterFinalMoveVector(AuPoint& vector) const
 		// Light speed is 10 minutes per parsec.
 		// Warp one is 10x light speed; warp 9 is 30x light speed.
 		double speed = warpSetting * SpeedOfWarp();
+		if(t_WarpStop.m_Ship == this)
+			speed = WarpStopSpeed(this, speed);
 		vector = AuPoint(0, speed, 0);
 
 		/*
@@ -16405,7 +16578,11 @@ void DaVessel::TickMovement(const AuElapsedTimer& last)
 	// Kick loose from 'at rest' state when appropriate.
 	StartMoving();
 
+	WarpStopState warpStopSaved;
+	bool warpStopArmed = WarpStopArm(this, last, warpStopSaved);
 	DaCapsule::TickMovement(last);
+	if(warpStopArmed)
+		WarpStopFinish(this, warpStopSaved);
 
 	// On the client, TickMovement is only called on the scene atom and the atom controlled by the scene atom, which could only be
 	// a vehicle, spacecraft or animal.

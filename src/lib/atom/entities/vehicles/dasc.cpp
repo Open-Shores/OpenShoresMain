@@ -5278,6 +5278,8 @@ bool DaSc::FloorHt(const AuPoint& loc, const AuPoint& gravityN, double& htAbvFlo
 	double floorHt;
 	if(isLocInside)
 	{
+		const DaCreature* climber = dynamic_cast<const DaCreature*>(forWho);
+		bool climbing = climber && climber->IsLadderPose();
 		m_DesignLock.lockForRead();
 		const AuScDesign* scd = LockDesign();
 		const AuScOldPlan* plan = FindOldPlan(scd);
@@ -5290,6 +5292,17 @@ bool DaSc::FloorHt(const AuPoint& loc, const AuPoint& gravityN, double& htAbvFlo
 				bool gravity = false, stairs = false;
 				OldPath::Point n(0, 0, 1);
 				double h = w.walk.FloorHt(p, gravity, stairs, n, false);
+				if(climbing)
+				{
+					OldPath::Point q = p;
+					for(int i = 0; i < 64 && w.walk.HatchBelow(q) == 2; i++)
+					{
+						q.z -= 8.0;
+						bool g = false, s = false;
+						OldPath::Point nq(0, 0, 1);
+						h = w.walk.FloorHt(q, g, s, nq, false) + (p.z - q.z);
+					}
+				}
 				inGravityWell = gravity;
 				onStairs = true;
 				htAbvFloor = h;
