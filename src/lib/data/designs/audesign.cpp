@@ -55,7 +55,7 @@ bool AuDesignTex::IsValid() const
 //static
 int AuDesignTex::MaxImageDimension()
 {
-	return 256;
+	return 2048;
 }
 
 int AuDesignTex::RepairPalette(AuDesignTex palette[SCTEXI_Count])
