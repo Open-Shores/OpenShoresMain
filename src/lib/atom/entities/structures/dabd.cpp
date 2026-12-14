@@ -23400,6 +23400,7 @@ public:
 
 static QMutex s_CosmeticLock;
 static QHash<quint64, AuCosmeticPair> s_CosmeticPairs;
+static QHash<quint32, QSet<quint64> > s_CosmeticByTo;
 
 void DaBd::CosmeticTradeMoved(DaBd* fromBd, const AuItem& item, quint32 count)
 {
@@ -23420,7 +23421,21 @@ void DaBd::CosmeticTradeMoved(DaBd* fromBd, const AuItem& item, quint32 count)
 	if(pair.m_Moved.size() < 20 || pair.m_Moved.Find(*moved) != pair.m_Moved.end())
 		pair.m_Moved.AddItem(*moved);
 	pair.m_FromBd = fromBd->Id().GetID();
-	pair.m_ToBd = Id().GetID();
+	if(pair.m_ToBd != Id().GetID())
+	{
+		if(pair.m_ToBd)
+		{
+			QHash<quint32, QSet<quint64> >::iterator oi = s_CosmeticByTo.find(pair.m_ToBd);
+			if(oi != s_CosmeticByTo.end())
+			{
+				(*oi).remove(key);
+				if((*oi).isEmpty())
+					s_CosmeticByTo.erase(oi);
+			}
+		}
+		pair.m_ToBd = Id().GetID();
+		s_CosmeticByTo[pair.m_ToBd].insert(key);
+	}
 	s_CosmeticLock.unlock();
 	delete moved;
 }
@@ -23433,14 +23448,19 @@ void DaBd::LaunchCosmeticTrips()
 	quint32 me = Id().GetID();
 	QList<QPair<quint64, AuCosmeticPair> > due;
 	s_CosmeticLock.lock();
-	for(QHash<quint64, AuCosmeticPair>::iterator pi = s_CosmeticPairs.begin(); pi != s_CosmeticPairs.end(); pi++)
+	QHash<quint32, QSet<quint64> >::const_iterator mine = s_CosmeticByTo.constFind(me);
+	if(mine != s_CosmeticByTo.cend())
 	{
-		if((*pi).m_ToBd != me || (*pi).m_Moved.empty())
-			continue;
-		if(!(*pi).m_Last.IsNull() && now < (*pi).m_Last.AddSecs(600))
-			continue;
-		due.append(QPair<quint64, AuCosmeticPair>(pi.key(), *pi));
-		(*pi).m_Last = now.AddSecs(-540);
+		for(QSet<quint64>::const_iterator ki = (*mine).cbegin(); ki != (*mine).cend(); ki++)
+		{
+			QHash<quint64, AuCosmeticPair>::iterator pi = s_CosmeticPairs.find(*ki);
+			if(pi == s_CosmeticPairs.end() || (*pi).m_ToBd != me || (*pi).m_Moved.empty())
+				continue;
+			if(!(*pi).m_Last.IsNull() && now < (*pi).m_Last.AddSecs(600))
+				continue;
+			due.append(QPair<quint64, AuCosmeticPair>(pi.key(), *pi));
+			(*pi).m_Last = now.AddSecs(-540);
+		}
 	}
 	s_CosmeticLock.unlock();
 	if(due.isEmpty())
@@ -24276,6 +24296,7 @@ void DaBd::TickVehicleCourier(const AuCourierShipment& shipment, DaWorldLL* worl
 		if(!vehicle)
 			return;
 		vehicle->SetCosmeticTrip(shipment.m_Cosmetic);
+		vehicle->SetCourier(true);
 		if(vehicle->IsWaterCraft())
 			world->FloatAtSeaLevel(vehicle, ll);
 		else if(heli)

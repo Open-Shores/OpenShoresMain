@@ -6167,7 +6167,11 @@ quint64 DaStar::MemoryUsage() const
 {
 	quint64 mem = DaAtom::MemoryUsage();
 	mem += sizeof(DaStar) - sizeof(DaAtom);
-	mem += m_Stargates.MemoryUsage();
+	if(m_StarLock.tryLockForRead())
+	{
+		mem += m_Stargates.MemoryUsage();
+		m_StarLock.unlock();
+	}
 	return mem;
 }
 

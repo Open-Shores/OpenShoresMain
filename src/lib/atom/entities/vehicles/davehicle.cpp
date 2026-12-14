@@ -36,6 +36,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QHash>
+#include <QMutex>
 
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
@@ -4456,6 +4457,8 @@ void DaVehicle::Tock(const AuTime& last, const AuTime& now, const AuScripts& scr
 	else
 	{
 		// This vehicle is not inside a spaceship.
+		if(SweepStrayVehicle())
+			return;
 		if(g_Au.m_EnableUnitDecay && (!IsNew() || BdId().IsNull()))
 		{
 			// "New" units that are in a city do not decay. If the city decays from under them, then they can decay.
@@ -12351,12 +12354,16 @@ quint64 DaVehicle::MemoryUsage() const
 {
 	quint64 mem = DaUnit::MemoryUsage();
 	mem += sizeof(DaVehicle) - sizeof(DaUnit);
-	mem += StringMemoryUsage(m_MotherShipName);
 
 	mem -= sizeof(AuOrdnance) * 3;
-	mem += m_Gun.MemoryUsage();
-	mem += m_Ord[0].MemoryUsage();
-	mem += m_Ord[1].MemoryUsage();
+	if(m_VehicleLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_MotherShipName);
+		mem += m_Gun.MemoryUsage();
+		mem += m_Ord[0].MemoryUsage();
+		mem += m_Ord[1].MemoryUsage();
+		m_VehicleLock.unlock();
+	}
 	return mem;
 }
 
@@ -12593,3 +12600,49 @@ double DaVehicle::ExploreRadius(const DaWorldLL& world) const
 	return ObstacleRadius() + 250*FeetPerMeter() + AltitudeAGL();
 }
 
+static QMutex s_StrayLock;
+static QHash<quint32, qint64> s_StraySince;
+
+bool DaVehicle::SweepStrayVehicle()
+{
+	quint32 id = Id().GetID();
+	bool stray = false;
+	DaWorldLL* world = dynamic_cast<DaWorldLL*>(Parent());
+	if(!g_Au.IsSceneClient() && world && !HasSubatoms() && !IsAutoDriving())
+	{
+		if(IsCourier())
+			stray = true;
+		else if(IsNew() && CreatedTime().MSecsSinceEpoch() < 1796515200000LL)
+		{
+			INDUSTRYID iid = InIndustry();
+			AuId home = MotherShip();
+			stray = iid != IID_VehicleFactory && iid != IID_AircraftFactory && iid != IID_ShipYard && iid != IID_BaseMotorPool &&
+					(home.IsNull() || !world->FindIdRecursive(home));
+		}
+	}
+	qint64 now = AuTime::CurrentMSecsSinceEpoch();
+	s_StrayLock.lock();
+	if(!stray)
+	{
+		s_StraySince.remove(id);
+		s_StrayLock.unlock();
+		return false;
+	}
+	QHash<quint32, qint64>::iterator si = s_StraySince.find(id);
+	if(si == s_StraySince.end())
+	{
+		s_StraySince.insert(id, now);
+		s_StrayLock.unlock();
+		return false;
+	}
+	bool expired = now - *si >= 10 * (qint64)d_MSecPerMin;
+	if(expired)
+		s_StraySince.erase(si);
+	s_StrayLock.unlock();
+	if(!expired)
+		return false;
+	qWarning() << "warning: DaVehicle stray removed" << id << Name() << (IsCourier() ? "courier" : "unused") << "home"
+			<< MotherShip().GetID();
+	Kill();
+	return true;
+}

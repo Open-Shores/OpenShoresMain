@@ -1574,7 +1574,7 @@ unsigned int DaItem::IsTocker() const
 			m_ItemLock.lockForRead();
 			bool isf = m_Item->IsFuseWeapon();
 			m_ItemLock.unlock();
-			if(isf)
+			if(isf && !IsStaticDisplay())
 				ms = d_MSecPerSec;
 		}
 		else
@@ -1682,7 +1682,7 @@ void DaItem::Tock(const AuTime& last, const AuTime& now, const AuScripts& script
 			tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
 		}
 
-	if(!m_OwnerId.IsNull() && last.ElapsedSecTicks(now) > 0)
+	if(!m_OwnerId.IsNull() && !IsStaticDisplay() && last.ElapsedSecTicks(now) > 0)
 	{
 		// This may be an armed fuse weapon.
 		m_ItemLock.lockForRead();
@@ -2945,14 +2945,22 @@ quint64 DaItem::MemoryUsage() const
 	mem += sizeof(m_StaticDisplay);
 	mem += sizeof(m_ItemLock);
 	mem += sizeof(m_Item);
-	if(m_Item)
-		mem += m_Item->MemoryUsage();
+	if(m_ItemLock.tryLockForRead())
+	{
+		if(m_Item)
+			mem += m_Item->MemoryUsage();
+		m_ItemLock.unlock();
+	}
 	mem += sizeof(m_ItemChangeTime);
 	mem += sizeof(m_OwnerLock);
 	mem += sizeof(m_OwnerChangeTime);
 	mem += sizeof(m_OwnerEmpire);
 	mem += sizeof(m_OwnerId);
-	mem += StringMemoryUsage(m_OwnerName);
+	if(m_OwnerLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_OwnerName);
+		m_OwnerLock.unlock();
+	}
 	mem += StringMemoryUsage(m_StaticRoom);
 	mem += sizeof(m_LastForage);
 	return mem;

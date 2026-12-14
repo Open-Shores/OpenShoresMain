@@ -7614,6 +7614,8 @@ int DaCreature::MountVehicle(DaVehicle* vehicle)
 	ChangePosAndOrient(AuAtomPos(vehicle->Id(), t));
 	SetVehicleSeatIndex((quint8)seatIndex);					// Remember my current vehicle seat index.
 	vehicle->SetUsed();										// Enable the vehicle to decay.
+	if(dynamic_cast<const DaPerson*>(this))
+		vehicle->SetCourier(false);
 	vehicle->SetModified();									// Signal the vehicle atom as modified.
 
 	// Certain actions are not performed on nu atoms.
@@ -7657,6 +7659,8 @@ int DaCreature::ForceMountVehicle(DaVehicle* vehicle)
 	SetVehicleSeatIndex((quint8)seatIndex);					// Remember my current vehicle seat index.
 	SyncController(AuSyncPose(seatPose, 0, 0, seatIndex));
 	vehicle->SetUsed();										// Enable the vehicle to decay.
+	if(dynamic_cast<const DaPerson*>(this))
+		vehicle->SetCourier(false);
 	vehicle->SetModified();									// Signal the vehicle atom as modified.
 
 	// Certain actions are not performed on nu atoms.
@@ -9396,15 +9400,27 @@ quint64 DaCreature::MemoryUsage() const
 {
 	quint64 mem = DaUnit::MemoryUsage();
 	mem += sizeof(DaCreature) - sizeof(DaUnit);
-	if(m_Body)
-		mem += m_Body->MemoryUsage();
+	if(m_BodyLock.tryLockForRead())
+	{
+		if(m_Body)
+			mem += m_Body->MemoryUsage();
+		m_BodyLock.unlock();
+	}
 	//DHH animalia
-	if(m_Console)
-		mem += m_Console->MemoryUsage();
-	if(m_ItemInHand)
-		mem += m_ItemInHand->MemoryUsage();
+	if(m_ConsoleLock.tryLockForRead())
+	{
+		if(m_Console)
+			mem += m_Console->MemoryUsage();
+		m_ConsoleLock.unlock();
+	}
+	if(m_ItemInHandLock.tryLockForRead())
+	{
+		if(m_ItemInHand)
+			mem += m_ItemInHand->MemoryUsage();
+		m_ItemInHandLock.unlock();
+	}
 	if(m_Ordnance)
-		mem += m_Ordnance->MemoryUsage();
+		mem += sizeof(AuItem);
 	return mem;
 }
 

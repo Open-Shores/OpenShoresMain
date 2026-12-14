@@ -18246,45 +18246,79 @@ quint64 DaSc::MemoryUsage() const
 
 	mem += sizeof(m_DesignLock);
 	mem += sizeof(m_DesignChg);
-	mem += m_Design.MemoryUsage();
 	mem += sizeof(m_DoorChg);
-	mem += (sizeof(quint16) + sizeof(AuTime)) * m_DoorOpenTimes.capacity();
-	mem += m_DoorStates.MemoryUsage();
 	mem += sizeof(m_LandingGearChg);
-	mem += m_LandingGearStates.MemoryUsage();
-	mem += m_LiftCalls.MemoryUsage();
 	mem += sizeof(m_LiftChg);
-	mem += m_Lifts.MemoryUsage();
+	if(m_DesignLock.tryLockForRead())
+	{
+		mem += m_Design.MemoryUsage();
+		mem += (sizeof(quint16) + sizeof(AuTime)) * m_DoorOpenTimes.capacity();
+		mem += m_DoorStates.MemoryUsage();
+		mem += m_LandingGearStates.MemoryUsage();
+		mem += m_LiftCalls.MemoryUsage();
+		mem += m_Lifts.MemoryUsage();
+		for(QHash<quint16, QString>::const_iterator dri = m_DoorRooms.cbegin(); dri != m_DoorRooms.cend(); dri++)
+			mem += sizeof(quint16) + StringMemoryUsage((*dri));
+		m_DesignLock.unlock();
+	}
 	mem += sizeof(m_TargetLoc);
 	mem += sizeof(m_TargetLocValid);
 
 	mem += sizeof(m_AirLock);
 	mem += sizeof(m_AirChg);
-	mem += m_AirPressures.MemoryUsage();
+	if(m_AirLock.tryLockForRead())
+	{
+		mem += m_AirPressures.MemoryUsage();
+		m_AirLock.unlock();
+	}
 
 	mem += sizeof(m_FTLLock);
 	mem += sizeof(m_FTLChg);
-	mem += m_FTLDrives.MemoryUsage();
+	if(m_FTLLock.tryLockForRead())
+	{
+		mem += m_FTLDrives.MemoryUsage();
+		m_FTLLock.unlock();
+	}
 
 	mem += sizeof(m_LandingSystemLock);
 	mem += sizeof(m_LandingSystemChg);
-	mem += m_LandingSystemStates.MemoryUsage();
+	if(m_LandingSystemLock.tryLockForRead())
+	{
+		mem += m_LandingSystemStates.MemoryUsage();
+		m_LandingSystemLock.unlock();
+	}
 
 	mem += sizeof(m_LauncherLock);
 	mem += sizeof(m_LauncherChg);
-	mem += m_LauncherStates.MemoryUsage();
+	if(m_LauncherLock.tryLockForRead())
+	{
+		mem += m_LauncherStates.MemoryUsage();
+		m_LauncherLock.unlock();
+	}
 
 	mem += sizeof(m_RoomLightLock);
 	mem += sizeof(m_RoomLightChg);
-	mem += m_RoomLightStates.MemoryUsage();
+	if(m_RoomLightLock.tryLockForRead())
+	{
+		mem += m_RoomLightStates.MemoryUsage();
+		m_RoomLightLock.unlock();
+	}
 
 	mem += sizeof(m_TRoomLock);
 	mem += sizeof(m_TRoomChg);
-	mem += m_TRoomStates.MemoryUsage();
+	if(m_TRoomLock.tryLockForRead())
+	{
+		mem += m_TRoomStates.MemoryUsage();
+		m_TRoomLock.unlock();
+	}
 
 	mem += sizeof(m_TurretPosLock);
 	mem += sizeof(m_TurretPosChg);
-	mem += m_TurretPos.MemoryUsage();
+	if(m_TurretPosLock.tryLockForRead())
+	{
+		mem += m_TurretPos.MemoryUsage();
+		m_TurretPosLock.unlock();
+	}
 
 	mem += sizeof(m_AudioShip);
 	mem += sizeof(m_DoorExt);
@@ -18299,8 +18333,6 @@ quint64 DaSc::MemoryUsage() const
 	mem += sizeof(m_DoorLift2Loc);
 	mem += sizeof(m_Siren);
 
-	for(QHash<quint16, QString>::const_iterator dri = m_DoorRooms.cbegin(); dri != m_DoorRooms.cend(); dri++)
-		mem += sizeof(quint16) + StringMemoryUsage((*dri));
 	mem += sizeof(m_DoorRoomsValid);
 																// is guarded by m_DesignLock and only contains hull doors.
 	for(QHash<quint16, QString>::const_iterator dri = m_RoomNames.cbegin(); dri != m_RoomNames.cend(); dri++)

@@ -845,7 +845,8 @@ CREATE TABLE a_Person
  posture                                smallint,               -- CITIZEN_POSTURE enum value, from dbdef.h, when AI controlled.
  autoEat                                boolean,                -- true to automatically eat food.
  domain                                 bytea,                  -- AuDomain
- lastOnLine                             timestamp               -- Last time SetOnLine was called.
+ lastOnLine                             timestamp,              -- Last time SetOnLine was called.
+ lastSafe                               bytea
 ) INHERITS (a_Creature);
 GRANT ALL ON a_Person TO audog;
 CREATE INDEX a_Person_id_index ON a_Person USING btree (id);

@@ -46,6 +46,108 @@
 #include <qsqldatabase.h>
 #include <QSqlError>
 #include <QSqlQuery>
+
+static bool RescueLimboRepairOn()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_LIMBO_REPAIR") > 0;
+	return s_On;
+}
+
+static bool RescueAtomExists(QSqlDatabase& db, quint32 id)
+{
+	QSqlQuery q(QString(), db);
+	q.prepare("SELECT 1 FROM a_Atom WHERE id=?;");
+	q.addBindValue(id);
+	return q.exec() && q.next();
+}
+
+static bool RescueLastSafeColumn(QSqlDatabase& db)
+{
+	QSqlQuery q(QString(), db);
+	return q.exec("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND "
+			"table_name='a_person' AND column_name='lastsafe';") && q.next();
+}
+
+static quint32 RescueRepairParent(QSqlDatabase& db, quint32 person, const QString& name, quint32 broken)
+{
+	quint32 parent = 0;
+	double loc[3] = {0, 0, 0};
+	double rot[3] = {0, 0, 0};
+	QString how;
+	if(RescueLastSafeColumn(db))
+	{
+		QSqlQuery q(QString(), db);
+		q.prepare("SELECT lastSafe FROM a_Person WHERE id=?;");
+		q.addBindValue(person);
+		if(q.exec() && q.next() && !q.value(0).isNull())
+		{
+			QByteArray ba = q.value(0).toByteArray();
+			QDataStream in(ba);
+			in.setVersion(QDataStream::Qt_5_0);
+			quint8 ver = 0;
+			quint32 safeParent = 0;
+			in >> ver >> safeParent >> loc[0] >> loc[1] >> loc[2] >> rot[0] >> rot[1] >> rot[2];
+			if(in.status() == QDataStream::Ok && ver == 1 && safeParent && safeParent != broken &&
+					RescueAtomExists(db, safeParent))
+			{
+				parent = safeParent;
+				how = "last safe place";
+			}
+		}
+	}
+	if(!parent)
+	{
+		QSqlQuery q(QString(), db);
+		q.prepare("SELECT spawnship FROM a_Person WHERE id=?;");
+		q.addBindValue(person);
+		quint32 ship = q.exec() && q.next() ? q.value(0).toUInt() : 0;
+		if(ship && ship != broken)
+		{
+			QSqlQuery qs(QString(), db);
+			qs.prepare("SELECT 1 FROM a_Sc WHERE id=?;");
+			qs.addBindValue(ship);
+			QSqlQuery qc(QString(), db);
+			qc.prepare("SELECT locx,locy,locz FROM a_Npc WHERE idp=? AND pose=? LIMIT 1;");
+			qc.addBindValue(ship);
+			qc.addBindValue((int)AuPose::Stand);
+			if(qs.exec() && qs.next() && qc.exec() && qc.next())
+			{
+				parent = ship;
+				loc[0] = qc.value(0).toDouble();
+				loc[1] = qc.value(1).toDouble();
+				loc[2] = qc.value(2).toDouble();
+				rot[0] = rot[1] = rot[2] = 0;
+				how = "spawn ship, beside a crew member";
+			}
+		}
+	}
+	if(!parent)
+	{
+		g_Au.Log(QString("Limbo Rescue: %1 %2 parent %3 does not exist and no safe place is known.")
+				.arg(person).arg(name).arg(broken));
+		return broken;
+	}
+	QSqlQuery qu(QString(), db);
+	qu.prepare("UPDATE a_Person SET idp=?, locx=?, locy=?, locz=?, rotx=?, roty=?, rotz=?, pose=?, seatIndex=0, "
+			"whichConsole=0, stationId=0, vecx=0, vecy=0, vecz=0 WHERE id=? AND idp=?;");
+	qu.addBindValue(parent);
+	for(int i = 0; i < 3; i++)
+		qu.addBindValue(loc[i]);
+	for(int i = 0; i < 3; i++)
+		qu.addBindValue(rot[i]);
+	qu.addBindValue((int)AuPose::Stand);
+	qu.addBindValue(person);
+	qu.addBindValue(broken);
+	if(!qu.exec() || qu.numRowsAffected() != 1)
+	{
+		g_Au.Log(QString("Limbo Rescue: %1 %2 parent %3 does not exist; moving to %4 failed.")
+				.arg(person).arg(name).arg(broken).arg(parent));
+		return broken;
+	}
+	g_Au.Log(QString("Limbo Rescue: %1 %2 parent %3 does not exist; moved to %4 (%5).")
+			.arg(person).arg(name).arg(broken).arg(parent).arg(how));
+	return parent;
+}
 #include <QStringList>
 
 template<class HASH> static void ShareDesignFaces(HASH& designs, const char* kind)
@@ -2807,6 +2909,15 @@ void DtDb::LoadAssignedAtoms()
 					qoff.finish();
 				}
 
+				bool repairedParent = false;
+				if(isPerson && idp && pose != (int)AuPose::Spawn && RescueLimboRepairOn() && !RescueAtomExists(db, idp))
+				{
+					quint32 repaired = RescueRepairParent(db, (*lai).GetID(), name, idp);
+					repairedParent = repaired != idp;
+					idp = repaired;
+				}
+				quint32 directParent = idp;
+
 				// Check to see if the parent atom is a vehicle or a spacecraft, or a vehicle in a spacecraft.
 				quint32 scId = 0;
 				quint32 vehicleId = 0;
@@ -2852,6 +2963,19 @@ void DtDb::LoadAssignedAtoms()
 				m_muAutoRescue.lock();
 				bool automatic = m_AutoRescueAt.contains((*lai).GetID());
 				m_muAutoRescue.unlock();
+				if(RescueLimboRepairOn() && (repairedParent || m_LimboRepaired.contains((*lai).GetID())))
+				{
+					if(automatic)
+					{
+						if(m_LimboRepaired.size() > 1000)
+							m_LimboRepaired.clear();
+						m_LimboRepaired.insert((*lai).GetID());
+						g_Au.Log(QString("Limbo Rescue: %1 %2 parent was repaired to %3; automatic rescue stops, a manual rescue "
+								"reloads in place there.").arg((*lai).GetID()).arg(name).arg(directParent));
+						continue;
+					}
+					m_LimboRepaired.remove((*lai).GetID());
+				}
 				if(isPerson && pose == (int)AuPose::Spawn)
 				{
 					if(automatic)
@@ -2863,19 +2987,24 @@ void DtDb::LoadAssignedAtoms()
 					}
 				}
 
-				if(!name.isEmpty() && idp && !scId && !vehicleId)
+				if(!name.isEmpty() && idp && ((!scId && !vehicleId) || RescueLimboRepairOn()))
 				{
 					QDateTime now = QDateTime::currentDateTimeUtc();
 					QMap<quint32, QDateTime>::iterator ti = m_InPlaceTried.find((*lai).GetID());
-					if(ti == m_InPlaceTried.end() || (*ti).secsTo(now) > 30 * 60)
+					if(ti == m_InPlaceTried.end() || (*ti).secsTo(now) > 30 * 60 ||
+							(RescueLimboRepairOn() && m_InPlaceParent.value((*lai).GetID()) != directParent))
 					{
 						if(m_InPlaceTried.size() > 1000)
+						{
 							m_InPlaceTried.clear();
+							m_InPlaceParent.clear();
+						}
 						m_InPlaceTried.insert((*lai).GetID(), now);
+						m_InPlaceParent.insert((*lai).GetID(), directParent);
 						if(g_Au.m_LogMessages & LOG_Admin)
 							g_Au.Log(QString("Limbo Rescue: Reloading %1 %2 in place at parent %3 first, rescue resumes in 90 s if "
 									"unclaimed.").arg((*lai).GetID()).arg(name).arg(idp));
-						emit ReloadInPlace(*lai, AuId(idp));
+						emit ReloadInPlace(*lai, AuId(RescueLimboRepairOn() ? directParent : idp));
 						emit LimboRescueLater(*lai);
 						continue;
 					}

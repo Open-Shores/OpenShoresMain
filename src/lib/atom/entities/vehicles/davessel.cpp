@@ -19502,17 +19502,53 @@ quint64 DaVessel::MemoryUsage() const
 	quint64 mem = DaCapsule::MemoryUsage();
 	mem += sizeof(DaVessel) - sizeof(DaCapsule);
 	mem += StringMemoryUsage(m_WhereMade);
-	mem += (sizeof(quint16) + sizeof(AuBayFired)) * m_BayFired.size();
-	mem += (sizeof(quint16) + sizeof(AuBaySetting)) * m_BaySetting.size();
-	mem += m_Cargo.MemoryUsage();
-	mem += m_Damage.MemoryUsage();
-	mem += (sizeof(quint16) + sizeof(AuGame*)) * m_Games.size();
-	mem += StringMemoryUsage(m_NameWithEmpire);
+	if(m_BayLock.tryLockForRead())
+	{
+		mem += (sizeof(quint16) + sizeof(AuBayFired)) * m_BayFired.size();
+		mem += (sizeof(quint16) + sizeof(AuBaySetting)) * m_BaySetting.size();
+		m_BayLock.unlock();
+	}
+	if(m_CargoLock.tryLockForRead())
+	{
+		mem += m_Cargo.MemoryUsage();
+		m_CargoLock.unlock();
+	}
+	if(m_DamageLock.tryLockForRead())
+	{
+		mem += m_Damage.MemoryUsage();
+		m_DamageLock.unlock();
+	}
+	if(m_GamesLock.tryLockForRead())
+	{
+		mem += (sizeof(quint16) + sizeof(AuGame*)) * m_Games.size();
+		m_GamesLock.unlock();
+	}
+	if(m_NameWithEmpireLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_NameWithEmpire);
+		m_NameWithEmpireLock.unlock();
+	}
 	mem += StringMemoryUsage(m_OwnerName);
-	mem += m_Roster.MemoryUsage();
-	mem += m_ssaShipSystems.MemoryUsage();
-	mem += (sizeof(quint16) + sizeof(AuOrdnance)) * m_Turrets.size();
-	mem += sizeof(DeWaypoint) * m_aWaypoints.capacity();
+	if(m_RosterLock.tryLockForRead())
+	{
+		mem += m_Roster.MemoryUsage();
+		m_RosterLock.unlock();
+	}
+	if(m_SystemsLock.tryLockForRead())
+	{
+		mem += m_ssaShipSystems.MemoryUsage();
+		m_SystemsLock.unlock();
+	}
+	if(m_TurretLock.tryLockForRead())
+	{
+		mem += (sizeof(quint16) + sizeof(AuOrdnance)) * m_Turrets.size();
+		m_TurretLock.unlock();
+	}
+	if(m_WaypointLock.tryLockForRead())
+	{
+		mem += sizeof(DeWaypoint) * m_aWaypoints.capacity();
+		m_WaypointLock.unlock();
+	}
 	if(m_TractorBeam)
 		mem += sizeof(AuTractorBeam);
 	return mem;

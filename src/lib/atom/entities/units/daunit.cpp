@@ -2087,9 +2087,17 @@ quint64 DaUnit::MemoryUsage() const
 {
 	quint64 mem = DaAtom::MemoryUsage();
 	mem += sizeof(DaUnit) - sizeof(DaAtom);
-	mem += StringMemoryUsage(m_sName);
-	mem += m_UnitDamage.MemoryUsage();
-	mem += m_Conditions.MemoryUsage();
+	if(m_UnitLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_sName);
+		mem += m_UnitDamage.MemoryUsage();
+		m_UnitLock.unlock();
+	}
+	if(m_ConditionsLock.tryLockForRead())
+	{
+		mem += m_Conditions.MemoryUsage();
+		m_ConditionsLock.unlock();
+	}
 	return mem;
 }
 

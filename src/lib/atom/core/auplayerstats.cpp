@@ -3650,6 +3650,8 @@ void AuPlayerStats::StoriesFinished(QList<quint32>& scriptIds) const
 quint64 AuPlayerStats::MemoryUsage() const
 {
 	quint64 mem = sizeof(AuPlayerStats);
+	if(!m_StatsLock.tryLock())
+		return mem;
 	mem += m_CreaturesTame.MemoryUsage();
 	mem += m_CreaturesWild.MemoryUsage();
 	mem += (sizeof(quint32) + sizeof(quint16)) * m_BuildingDesignsBought.size();
@@ -3677,6 +3679,7 @@ quint64 AuPlayerStats::MemoryUsage() const
 	mem += (sizeof(STATION_STAT_TYPE) + sizeof(AuPlayerStatsStation)) * m_Stations.size();
 	mem += sizeof(quint32) * m_StoriesFinished.capacity();
 	mem += (sizeof(SYSTEM) + sizeof(AuPlayerStatsSystem)) * m_Systems.size();
+	m_StatsLock.unlock();
 	return mem;
 }
 

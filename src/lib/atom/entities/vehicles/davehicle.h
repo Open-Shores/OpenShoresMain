@@ -102,6 +102,7 @@ public:
 		SWITCH_Hold						= 0x08,					// Brakes hold on/off switch.
 		SWITCH_OrbitRings				= 0x10,					// Orbit ring visibility on/off switch.
 		SWITCH_FuelGranted				= 0x20,
+		SWITCH_Courier					= 0x40,
 	};
 
 	enum WEAPON_RACK
@@ -932,6 +933,9 @@ public:
 	void AutoStop();
 	inline void SetCosmeticTrip(bool on) { m_CosmeticTrip = on; }
 	inline bool IsCosmeticTrip() const { return m_CosmeticTrip; }
+	inline void SetCourier(bool on) { if(on) m_Switches |= SWITCH_Courier; else m_Switches &= (quint8)~SWITCH_Courier; }
+	inline bool IsCourier() const { return (m_Switches & SWITCH_Courier) != 0; }
+	bool SweepStrayVehicle();
 	bool IsAutoDriving() const;
 	bool AutoArrived() const;
 	bool AutoGaveUp() const;

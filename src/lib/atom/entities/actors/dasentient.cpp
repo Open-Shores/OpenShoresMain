@@ -26215,13 +26215,21 @@ quint64 DaSentient::MemoryUsage() const
 {
 	quint64 mem = DaCreature::MemoryUsage();
 	mem += sizeof(DaSentient) - sizeof(DaCreature);
-	mem += sizeof(AuAIOrder) * m_AIOrders.size();
-	mem += sizeof(AuSentientDecision::DECISION)	* m_Decisions.capacity();
+	if(m_ThinkLock.tryLockForRead())
+	{
+		mem += sizeof(AuAIOrder) * m_AIOrders.size();
+		mem += sizeof(AuSentientDecision::DECISION)	* m_Decisions.capacity();
+		m_ThinkLock.unlock();
+	}
 	if(m_DecisionTable)
 		mem += sizeof(AuSentientDecision) * AuSentientDecision::D_COUNT;
-	mem += m_AIRecentPath.MemoryUsage();
-	if(m_AIScRoute)
-		mem += sizeof(AuScRouteLoc) * m_AIScRoute->size();
+	if(m_SentientLock.tryLockForRead())
+	{
+		mem += m_AIRecentPath.MemoryUsage();
+		if(m_AIScRoute)
+			mem += sizeof(AuScRouteLoc) * m_AIScRoute->size();
+		m_SentientLock.unlock();
+	}
 	return mem;
 }
 

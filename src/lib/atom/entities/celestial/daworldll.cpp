@@ -12975,26 +12975,37 @@ quint64 DaWorldLL::MemoryUsage() const
 {
 	quint64 mem = DaWorld::MemoryUsage();
 	mem += sizeof(DaWorldLL) - sizeof(DaWorld);
-	mem += StringMemoryUsage(m_CaptName);
-	mem += m_CitizenSuppliers.MemoryUsage();
-	mem += StringMemoryUsage(m_ClaimPersonName);
-	mem += m_GeologicalFeatures.MemoryUsage();
-	if(m_RoadMap)
-		mem += m_RoadMap->MemoryUsage();
-	mem += m_TroopSuppliers.MemoryUsage();
+	if(m_LLLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_CaptName);
+		mem += m_CitizenSuppliers.MemoryUsage();
+		mem += StringMemoryUsage(m_ClaimPersonName);
+		mem += m_GeologicalFeatures.MemoryUsage();
+		if(m_RoadMap)
+			mem += m_RoadMap->MemoryUsage();
+		mem += m_TroopSuppliers.MemoryUsage();
+		mem += (sizeof(AuId) + sizeof(int)) * m_TroopSuppliers.MemoryUsage();
+		m_LLLock.unlock();
+	}
 
-	for(QMap<AuGlobeLLF, AuIdList>::const_iterator bi = m_BuildingMap.cbegin(); bi != m_BuildingMap.cend(); bi++)
-		mem += sizeof(AuGlobeLLF) + sizeof(AuId) * (*bi).size();
+	if(m_BuildingMapLock.tryLock())
+	{
+		for(QMap<AuGlobeLLF, AuIdList>::const_iterator bi = m_BuildingMap.cbegin(); bi != m_BuildingMap.cend(); bi++)
+			mem += sizeof(AuGlobeLLF) + sizeof(AuId) * (*bi).size();
+		m_BuildingMapLock.unlock();
+	}
 
-	if(m_Enclosures)
-		mem += sizeof(AuWorldEnclosure) * m_Enclosures->size();
-	if(m_Irrigation)
-		mem += sizeof(AuWorldIrrigation) * m_Irrigation->size();
+	if(m_EnclosureLock.tryLockForRead())
+	{
+		if(m_Enclosures)
+			mem += sizeof(AuWorldEnclosure) * m_Enclosures->size();
+		if(m_Irrigation)
+			mem += sizeof(AuWorldIrrigation) * m_Irrigation->size();
+		m_EnclosureLock.unlock();
+	}
 
 	if(m_LandingSites)
 		mem += sizeof(AuPoint) * ResourceZones();
-
-	mem += (sizeof(AuId) + sizeof(int)) * m_TroopSuppliers.MemoryUsage();
 
 	if(m_Village)
 		mem += sizeof(AuVillage);

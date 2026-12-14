@@ -35,6 +35,9 @@
 #include "dabd.h"
 #include "dacapsule.h"
 #include "dadesigner.h"
+#include "dateleporter.h"
+#include "davessel.h"
+#include <atomic>
 #include "dagalaxy.h"
 #include "daitem.h"
 #include "danpc.h"
@@ -11147,12 +11150,97 @@ void DaPerson::SensorScan(AuSensorBlipList& blips, const AuPoint& /*scannerLoc*/
 }
 
 // Insert first time database record.
+static bool PersonLimboRepairOn()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_LIMBO_REPAIR") > 0;
+	return s_On;
+}
+
+static bool PersonLastSafeColumn(QSqlDatabase& db)
+{
+	static std::atomic<int> s_Has{-1};
+	int has = s_Has.load();
+	if(has < 0)
+	{
+		QSqlQuery q(QString(), db);
+		has = q.exec("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND "
+				"table_name='a_person' AND column_name='lastsafe';") && q.next() ? 1 : 0;
+		s_Has.store(has);
+	}
+	return has > 0;
+}
+
+static const DaAtom* PersonTransientParent(const DaPerson& person)
+{
+	const DaAtom* parent = person.Parent();
+	if(!parent)
+		return 0;
+	const DaDesignBase* studio = person.FindParentDesignBaseInEnv();
+	if(studio)
+		return studio;
+	if(dynamic_cast<const DaTeleporter*>(parent))
+		return parent;
+	return 0;
+}
+
+static AuAtomPos PersonSafePos(const DaPerson& person, const DaAtom** safeParent)
+{
+	const DaAtom* transient = PersonTransientParent(person);
+	if(transient && !transient->ParentId().IsNull())
+	{
+		if(safeParent)
+			*safeParent = transient->Parent();
+		return AuAtomPos(transient->ParentId(), transient->Transform());
+	}
+	if(safeParent)
+		*safeParent = person.Parent();
+	return AuAtomPos(person.Pos());
+}
+
+static AuAtomPos PersonSavePos(const DaPerson& person)
+{
+	if(!PersonLimboRepairOn() || person.IsOnLine())
+		return AuAtomPos(person.Pos());
+	return PersonSafePos(person, 0);
+}
+
+static void PersonStoreLastSafe(const DaPerson& person, QSqlDatabase& db)
+{
+	if(!PersonLimboRepairOn() || person.IsAwaitingSpawn() || !PersonLastSafeColumn(db))
+		return;
+	const DaAtom* safeParent = 0;
+	const AuAtomPos safe = PersonSafePos(person, &safeParent);
+	if(!safeParent || safe.ParentId().IsNull() || safeParent->Id() != safe.ParentId())
+		return;
+	if(!dynamic_cast<const DaVessel*>(safeParent) && !dynamic_cast<const DaVehicle*>(safeParent) &&
+			!dynamic_cast<const DaBd*>(safeParent) && !dynamic_cast<const DaWorld*>(safeParent))
+		return;
+	AuPoint loc = safe.Translation();
+	AuPoint rot = safe.Rotation();
+	QByteArray ba;
+	QDataStream out(&ba, QIODevice::WriteOnly);
+	out.setVersion(QDataStream::Qt_5_0);
+	out << (quint8)1 << (quint32)safe.ParentId().GetID() << loc.x << loc.y << loc.z << rot.x << rot.y << rot.z;
+	QSqlQuery sp(QString(), db);
+	bool savepoint = sp.exec("SAVEPOINT lastsafe;");
+	QSqlQuery q(QString(), db);
+	q.prepare("UPDATE a_Person SET lastSafe=? WHERE id=?;");
+	q.addBindValue(ba);
+	q.addBindValue(person.Id().GetID());
+	bool ok = q.exec();
+	if(savepoint)
+	{
+		QSqlQuery end(QString(), db);
+		end.exec(ok ? "RELEASE SAVEPOINT lastsafe;" : "ROLLBACK TO SAVEPOINT lastsafe;");
+	}
+}
+
 void DaPerson::Insert(QSqlDatabase& db) const
 {
 	if(IsDead())
 		return;
 
-	AuAtomPos pos(Pos());
+	AuAtomPos pos(PersonSavePos(*this));
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
@@ -11457,9 +11545,10 @@ void DaPerson::Update(QSqlDatabase& db) const
 	if(IsDead())
 		return;
 
-	AuAtomPos pos(Pos());
+	AuAtomPos pos(PersonSavePos(*this));
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
+	PersonStoreLastSafe(*this, db);
 
 	// Are we saving the selfie?
 	QString selfieField;
@@ -24041,9 +24130,13 @@ quint64 DaPerson::MemoryUsage() const
 	quint64 mem = DaSentient::MemoryUsage();
 	mem += sizeof(DaPerson) - sizeof(DaSentient);
 	mem += m_Stats.MemoryUsage();
-	mem += m_ArenaExitInv.MemoryUsage();
-	mem += StringMemoryUsage(m_DesignPass);
-	mem += m_Log.MemoryUsage();
+	if(m_PersonLock.tryLockForRead())
+	{
+		mem += m_ArenaExitInv.MemoryUsage();
+		mem += StringMemoryUsage(m_DesignPass);
+		mem += m_Log.MemoryUsage();
+		m_PersonLock.unlock();
+	}
 #if(QT_VERSION >= QT_VERSION_CHECK(5,10,0))
 	mem += m_Selfie.sizeInBytes();
 #else
@@ -24052,10 +24145,26 @@ quint64 DaPerson::MemoryUsage() const
 	mem += StringMemoryUsage(m_SpawnBdName);
 	mem += StringMemoryUsage(m_SpawnBdSystemName);
 	mem += StringMemoryUsage(m_SpawnShipName);
-	mem += m_Gear.MemoryUsage();
-	mem += m_Jobs.MemoryUsage();
-	mem += m_Memories.MemoryUsage();
-	mem += m_SeaChest.MemoryUsage();
+	if(m_GearLock.tryLockForRead())
+	{
+		mem += m_Gear.MemoryUsage();
+		m_GearLock.unlock();
+	}
+	if(m_JobsLock.tryLockForRead())
+	{
+		mem += m_Jobs.MemoryUsage();
+		m_JobsLock.unlock();
+	}
+	if(m_MemoryLock.tryLockForRead())
+	{
+		mem += m_Memories.MemoryUsage();
+		m_MemoryLock.unlock();
+	}
+	if(m_SeaChestLock.tryLockForRead())
+	{
+		mem += m_SeaChest.MemoryUsage();
+		m_SeaChestLock.unlock();
+	}
 	return mem;
 }
 

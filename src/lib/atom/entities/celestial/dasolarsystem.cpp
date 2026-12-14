@@ -6759,16 +6759,48 @@ quint64 DaSolarSystem::MemoryUsage() const
 {
 	quint64 mem = DaAtom::MemoryUsage();
 	mem += sizeof(DaSolarSystem) - sizeof(DaAtom);
-	mem += StringMemoryUsage(m_CatalogName);
-	mem += (sizeof(quint32) + sizeof(AuSysDet_)) * m_DetectedBy.size();
-	mem += (sizeof(quint32) + sizeof(AuElapsedTimer)) * m_EmpiresPresent.size();
-	mem += sizeof(quint32) * m_ExploredBy.capacity();
-	mem += sizeof(quint32) * m_ScannedBy.capacity();
+	if(m_CatalogNameLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_CatalogName);
+		m_CatalogNameLock.unlock();
+	}
+	if(m_DetectedByLock.tryLockForRead())
+	{
+		mem += (sizeof(quint32) + sizeof(AuSysDet_)) * m_DetectedBy.size();
+		m_DetectedByLock.unlock();
+	}
+	if(m_EmpiresPresentLock.tryLockForRead())
+	{
+		mem += (sizeof(quint32) + sizeof(AuElapsedTimer)) * m_EmpiresPresent.size();
+		m_EmpiresPresentLock.unlock();
+	}
+	if(m_ExploredByLock.tryLockForRead())
+	{
+		mem += sizeof(quint32) * m_ExploredBy.capacity();
+		m_ExploredByLock.unlock();
+	}
+	if(m_ScannedByLock.tryLockForRead())
+	{
+		mem += sizeof(quint32) * m_ScannedBy.capacity();
+		m_ScannedByLock.unlock();
+	}
 	mem += sizeof(m_LastAvatarAccountActiveLock);
 	mem += sizeof(m_LastAvatarAccountActive);
-	mem += StringMemoryUsage(m_sName);
-	mem += m_Wormholes.MemoryUsage();
-	mem += m_CommodityExchange.MemoryUsage();
+	if(m_NameLock.tryLockForRead())
+	{
+		mem += StringMemoryUsage(m_sName);
+		m_NameLock.unlock();
+	}
+	if(m_WormholesLock.tryLockForRead())
+	{
+		mem += m_Wormholes.MemoryUsage();
+		m_WormholesLock.unlock();
+	}
+	if(m_CommodityExchangeLock.tryLockForRead())
+	{
+		mem += m_CommodityExchange.MemoryUsage();
+		m_CommodityExchangeLock.unlock();
+	}
 	return mem;
 }
 

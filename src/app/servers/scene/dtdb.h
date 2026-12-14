@@ -476,6 +476,8 @@ private:
 	QMutex					m_muAtomsInLimbo;		// Guards m_AtomsInLimbo.
 	AuIdList				m_AtomsInLimbo;			// Atoms requested to be recovered from limbo. (Only on scene master).
 	QMap<quint32, QDateTime>	m_InPlaceTried;
+	QMap<quint32, quint32>	m_InPlaceParent;
+	QSet<quint32>	m_LimboRepaired;
 	QMutex					m_muReloadInPlace;
 	QList<QPair<AuId, AuId>>	m_ReloadInPlace;
 	QList<qint64>			m_ReloadInPlaceAt;

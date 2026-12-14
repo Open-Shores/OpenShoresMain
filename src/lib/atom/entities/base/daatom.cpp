@@ -8760,18 +8760,26 @@ void DaAtom::RenderSc(const AuMatrix4x4& projection, AuAtomRenderInfo& ari, AuMo
 quint64 DaAtom::MemoryUsage() const
 {
 	quint64 mem = sizeof(DaAtom);
-	mem += sizeof(AuDamageToApply) * m_DamageToApply.size();
-	m_EffectsLock.lockForRead();
-	if(m_Effects)
-		mem += m_Effects->MemoryUsage();
-	m_EffectsLock.unlock();
+	if(m_DamageToApplyLock.tryLockForRead())
+	{
+		mem += sizeof(AuDamageToApply) * m_DamageToApply.size();
+		m_DamageToApplyLock.unlock();
+	}
+	if(m_EffectsLock.tryLockForRead())
+	{
+		if(m_Effects)
+			mem += m_Effects->MemoryUsage();
+		m_EffectsLock.unlock();
+	}
 
-	m_EnvironLock.lockForRead();
-	if(m_Environ)
-		mem += m_Environ->MemoryUsage();
+	if(m_EnvironLock.tryLockForRead())
+	{
+		if(m_Environ)
+			mem += m_Environ->MemoryUsage();
+		m_EnvironLock.unlock();
+	}
 	mem += sizeof(m_EnvVector);
 	mem += sizeof(m_Illumination);
-	m_EnvironLock.unlock();
 	return mem;
 }
 

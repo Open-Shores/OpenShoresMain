@@ -890,7 +890,11 @@ quint64 DaTeleporter::MemoryUsage() const
 {
 	quint64 mem = DaAtom::MemoryUsage();
 	mem += sizeof(DaTeleporter) - sizeof(DaAtom);
-	mem += m_Teleporters.MemoryUsage();
+	if(m_TeleporterLock.tryLockForRead())
+	{
+		mem += m_Teleporters.MemoryUsage();
+		m_TeleporterLock.unlock();
+	}
 	return mem;
 }
 

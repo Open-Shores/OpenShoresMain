@@ -11228,8 +11228,30 @@ void AuSceneServerApp::DeactivateAvatars()
 	}
 
 	// We do this once per day.
-	if(m_AvatarDeactivateTime.ElapsedSec() < 60*60*24)
+	if(DbStatus() != DtDb::Loaded)
 		return;
+	static bool s_AvatarsQueried = false;
+	if(s_AvatarsQueried)
+	{
+		if(m_AvatarDeactivateTime.ElapsedSec() < 60*60*6)
+			return;
+	}
+	else if(m_AvatarDeactivateTime.ElapsedSec() < 60*60)
+	{
+		static AuElapsedTimer s_LoadCheck;
+		if(s_LoadCheck.isValid() && s_LoadCheck.ElapsedSec() < 30)
+			return;
+		s_LoadCheck.restart();
+		m_rwAtomManagers.lockForRead();
+		size_t assigned = m_MySystems.size();
+		m_rwAtomManagers.unlock();
+		QHash<AuId, unsigned int> loaded;
+		g_Au.TallyAtomTockerSystemStatus(loaded);
+		if(assigned == 0 || (size_t)loaded.size() < assigned)
+			return;
+		qDebug() << "AuSceneServerApp::DeactivateAvatars all" << assigned << "assigned systems loaded";
+	}
+	s_AvatarsQueried = true;
 	m_AvatarDeactivateTime.restart();
 
 	// Get lists of all avatars from the login server.
@@ -13022,8 +13044,10 @@ QStringList AuSceneServerApp::ReportMemoryUsage(bool noLocks)
 	quint64 modelTotal = 0;
 	if(m_ModelCache)
 	{
+		g_Au.LockGLModelsForRead();
 		models = m_ModelCache->capacity();
 		modelTotal = m_ModelCache->MemoryUsage();
+		g_Au.UnlockGLModels();
 	}
 	mem << QString("3D Models %L1 using %L2 bytes").arg(models).arg(modelTotal);
 
