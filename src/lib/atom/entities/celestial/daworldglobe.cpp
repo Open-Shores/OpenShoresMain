@@ -9444,7 +9444,7 @@ void DaWorldGlobe::Update(QSqlDatabase& db) const
 			"timeTock=?, timeDeath=?, "
 			"name=?, orbitRadius=?, "
 			"captId=?, captName=?, claimedBy=?, claimLon=?, claimLat=?, claimId=?, claimName=?, claimTime=?, geoFeatures=?, "
-			"dna=?, indSpec=?, village=?, fogOfWar=?");
+			"dna=?, indSpec=?, village=?, fogOfWar=?, terrain=?");
 	if(m_pFlora)
 		sq += ", flora=?";
 	if(m_pFauna)
@@ -9531,6 +9531,20 @@ void DaWorldGlobe::Update(QSqlDatabase& db) const
 		QDataStream out(&ba, QIODevice::WriteOnly);
 		out.setVersion(QDataStream::Qt_4_1);
 		out << *m_FogOfWar;
+		qa.addBindValue(ba);
+	}
+
+	{
+		QByteArray ba;
+		QDataStream out(&ba, QIODevice::WriteOnly);
+		out.setVersion(QDataStream::Qt_4_1);
+		out << m_TerrainFrequency;
+		out << m_TerrainPersFactor;
+		out << m_TerrainPersistence;
+		out << m_TerrainXOff;
+		out << m_TerrainYOff;
+		out << m_TerrainWaterFactor;
+		out << m_OrbitIndex;
 		qa.addBindValue(ba);
 	}
 
