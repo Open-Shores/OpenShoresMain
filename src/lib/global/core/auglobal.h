@@ -1161,11 +1161,15 @@ public:
 	}
 
 	// Commodities
+	const DbCommodity& BadCommodity(COMMODITYID cid) const;
+
 	inline const DbCommodity& Commodity(COMMODITYID cid) const
 	{
 		// Redirect obsolete computer to new computer, to prevent crash.
 		if(cid == CID_ComputerObsolete)
 			cid = CID_Computer;
+		if((quint32)cid >= (quint32)m_CommodityArray.count())
+			return BadCommodity(cid);
 
 		Q_ASSERT(cid < m_CommodityArray.count());
 		Q_ASSERT(m_CommodityArray[cid].m_id == cid);
