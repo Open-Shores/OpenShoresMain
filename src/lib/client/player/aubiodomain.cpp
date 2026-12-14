@@ -20,6 +20,7 @@
 
 AuBioDomainTable::AuBioDomainTable(QWidget* parent) : QTableWidget(0,1, parent)
 {
+	m_MousePressItem = 0;
 	setEditTriggers(QAbstractItemView::NoEditTriggers);
 	setSelectionBehavior(QAbstractItemView::SelectRows);
 	setSelectionMode(QAbstractItemView::SingleSelection);
@@ -228,6 +229,27 @@ void AuBioDomain::UpdateContents()
 
 void AuBioDomain::SystemRightClicked(QTableWidgetItem* item)
 {
+	AuId systemId;
+	QString systemName;
+	if(item)
+	{
+		systemId = item->data(Qt::UserRole).value<AuId>();
+		systemName = item->text();
+	}
+	bool timerWasActive = m_timer && m_timer->isActive();
+	if(timerWasActive)
+		m_timer->stop();
+	struct RestartTimer
+	{
+		QTimer* t;
+		bool on;
+		~RestartTimer()
+		{
+			if(on && t)
+				t->start(1000);
+		}
+	} restart = { m_timer, timerWasActive };
+
 	// Show a menu with the delete option.
 	QMenu menu(this);
 
@@ -262,9 +284,6 @@ void AuBioDomain::SystemRightClicked(QTableWidgetItem* item)
 	}
 	else if(action == remove)
 	{
-		AuId systemId = item->data(Qt::UserRole).value<AuId>();
-		QString systemName = item->text();
-
 		QString smsg = tr("<html>"
 				"Confirm removal of %1 from your land."
 				"</html>").arg(systemName);
