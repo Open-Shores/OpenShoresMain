@@ -5659,7 +5659,7 @@ void DaWorldGasGiant::BuildingChanged(const AuMatrix4x4& bldM, double radius, Au
 		{
 			// The center of the building is not in the globe surface triangle.
 			// Do more work to check the radius of the building, plus the blend margin.
-			int radits = (radius / 20*FeetPerMeter()) + 1;	// Number of 20m radii increments to test.
+			int radits = (radius / (20*FeetPerMeter())) + 1;	// Number of 20m radii increments to test.
 			double radinc = radius / radits;				// Radius per increment.
 			for(int rad=1; rad<=radits; rad++)
 			{
