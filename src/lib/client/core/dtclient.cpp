@@ -696,7 +696,13 @@ bool DtClient::ReadPacket(const QByteArray& ba, QTcpSocket& tcpSocket)
 				// New building arrived so clear building map.
 				DaWorldLL* llworld = dynamic_cast<DaWorldLL*>(bd->Parent());
 				if(llworld)
+				{
+					AuMatrix4x4 mBld(bd->Transform());
+					mBld.Translate(bd->SiteCenter());
+					AuAddDevelopmentNote(llworld->Id(), mBld.Translation(),
+							MAX(bd->SiteBoxRadius().Length(), bd->RoughSiteRadius()) + 10*FeetPerMeter());
 					llworld->ClearMaps();
+				}
 			}
 		}
 		else

@@ -10,6 +10,7 @@
 
 #include <QMutex>
 #include <QSharedPointer>
+#include <QVector>
 #include "aucommodityexchange.h"
 #include "auweather.h"
 #include "augeologicalfeature.h"
@@ -1283,6 +1284,16 @@ public:
 
 quint64& AuTerrainShadowSerial();
 AUATOM_DLL int AuWorldDevelopmentSerial();
+
+struct AuDevelopmentNote
+{
+	AuId								m_World;
+	AuPoint								m_Loc;
+	double								m_Radius;
+};
+
+AUATOM_DLL void AuAddDevelopmentNote(const AuId& world, const AuPoint& loc, double radius);
+AUATOM_DLL bool AuDevelopmentNotesSince(int& serial, QVector<AuDevelopmentNote>& notes);
 
 class AuAtGlobeVAO
 {

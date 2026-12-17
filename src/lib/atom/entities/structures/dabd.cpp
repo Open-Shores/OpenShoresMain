@@ -11451,6 +11451,9 @@ void DaBd::TickOnClient(const AuElapsedTimer& last)
 				if(HasEnclosedEnvironment())
 					llworld->InvalidateEnclosureCache();
 				InvalidateEnvironmentRecursive();
+				AuMatrix4x4 mBld(Transform());
+				mBld.Translate(SiteCenter());
+				AuAddDevelopmentNote(llworld->Id(), mBld.Translation(), SiteBoxRadius().Length() + 10*FeetPerMeter());
 				llworld->ClearMaps();
 			}
 			m_Ticked = true;

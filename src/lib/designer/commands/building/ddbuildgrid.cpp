@@ -36,6 +36,7 @@ static const qint64 SafetyRecheckMs = 30000;
 static const int CacheCap = 80000;
 static const double MovedFt = 0.05;
 static const qint64 FillUploadMs = 50;
+static const qint64 LateRecheckMs = 2000;
 
 static void Metric(const DaWorldLL* world, double lon, double lat, double& north, double& east)
 {
@@ -106,6 +107,16 @@ struct Pending
 		: a(aa), b(bb), lonA(lon0), latA(lat0), lonB(lon1), latB(lat1), ka(k0), kb(k1) {}
 };
 
+struct Late
+{
+	AuPoint				loc;
+	double				reach;
+	qint64				dueMs;
+
+	Late() : reach(0), dueMs(0) {}
+	Late(const AuPoint& l, double r, qint64 d) : loc(l), reach(r), dueMs(d) {}
+};
+
 struct State
 {
 	AuId				worldId;
@@ -119,8 +130,10 @@ struct State
 	QHash<NodeKey, Cached> cache;
 	quint32				gen;
 	int					geoCount;
-	int					devSerial;
+	int					noteSerial;
 	AuElapsedTimer		safety;
+	AuElapsedTimer		clock;
+	QVector<Late>		later;
 
 	bool				havePatch;
 	int					row0, col0, band0;
@@ -142,7 +155,7 @@ struct State
 	QVector<GLfloat>	verts;
 
 	State()
-		: spacing(0), ready(false), globe(false), rowRad(0), gen(1), geoCount(INT_MIN), devSerial(INT_MIN), havePatch(false),
+		: spacing(0), ready(false), globe(false), rowRad(0), gen(1), geoCount(INT_MIN), noteSerial(INT_MIN), havePatch(false),
 		row0(0), col0(0), band0(0), next(0), dirty(true), vao(0), vbo(0)
 	{
 		for(int b = 0; b < Buckets; b++)
@@ -228,20 +241,70 @@ static void ForgetAll()
 	s.next = 0;
 	s.dirty = true;
 	s.geoCount = INT_MIN;
-	s.devSerial = INT_MIN;
+	s.noteSerial = INT_MIN;
 	s.safety.invalidate();
+	s.later.clear();
+}
+
+static void MarkStale(const AuPoint& loc, double reach)
+{
+	quint32 stale = s.gen == 1 ? 2 : 1;
+	bool any = false;
+	for(QVector<Node>::iterator ni = s.nodes.begin(); ni != s.nodes.end(); ni++)
+		if(ni->gen == s.gen && ni->t.Distance(loc) <= reach)
+		{
+			ni->gen = stale;
+			any = true;
+		}
+	for(QHash<NodeKey, Cached>::iterator ci = s.cache.begin(); ci != s.cache.end(); ci++)
+		if(ci->gen == s.gen && ci->t.Distance(loc) <= reach)
+			ci->gen = stale;
+	if(any)
+		s.next = 0;
 }
 
 static void CheckForChanges(const DaWorldLL* world)
 {
 	bool changed = false;
 	int geo = world->GeoWriteCount();
-	int dev = AuWorldDevelopmentSerial();
-	if(geo != s.geoCount || dev != s.devSerial)
+	if(geo != s.geoCount)
 	{
 		changed = s.geoCount != INT_MIN;
 		s.geoCount = geo;
-		s.devSerial = dev;
+	}
+	if(!s.clock.isValid())
+		s.clock.start();
+	qint64 now = s.clock.elapsed();
+	QVector<AuDevelopmentNote> notes;
+	if(!AuDevelopmentNotesSince(s.noteSerial, notes))
+		changed = true;
+	for(QVector<AuDevelopmentNote>::const_iterator ni = notes.cbegin(); ni != notes.cend() && !changed; ni++)
+	{
+		if(ni->m_World != world->Id())
+			continue;
+		if(!(ni->m_Radius > 0))
+		{
+			changed = true;
+			continue;
+		}
+		double reach = ni->m_Radius + s.spacing;
+		MarkStale(ni->m_Loc, reach);
+		s.later.append(Late(ni->m_Loc, reach, now + LateRecheckMs));
+	}
+	for(int i = 0; i < s.later.size(); )
+	{
+		if(changed)
+		{
+			s.later.clear();
+			break;
+		}
+		if(s.later[i].dueMs > now)
+		{
+			i++;
+			continue;
+		}
+		MarkStale(s.later[i].loc, s.later[i].reach);
+		s.later.remove(i);
 	}
 	if(!s.safety.isValid() || s.safety.elapsed() > SafetyRecheckMs)
 	{

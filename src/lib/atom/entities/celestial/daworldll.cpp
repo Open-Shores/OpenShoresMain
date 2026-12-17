@@ -18,6 +18,7 @@
 #include "auroadmap.h"
 #include "auroadnet.h"
 #include "auscface.h"
+#include <climits>
 #include <cstring>
 #include "auscparts.h"
 #include "ausmokeparticles.h"
@@ -44,6 +45,7 @@
 #include "dgdata.h"
 #include "dprock.h"
 #include "aunaming.h"
+#include <QMutex>
 #include <queue>
 
 #define ROAD_MAX_ALT_DEVIATION			(15*FeetPerMeter())		// Max difference between road level and actual ground level.
@@ -8997,11 +8999,45 @@ int AuWorldDevelopmentSerial()
 	return s_WorldDevelopmentSerial.loadAcquire();
 }
 
+static const int DEVELOPMENT_NOTES = 512;
+static QMutex s_DevelopmentNoteLock;
+static QVector<AuDevelopmentNote> s_DevelopmentNotes;
+static int s_DevelopmentNoteSerial = 0;
+
+void AuAddDevelopmentNote(const AuId& world, const AuPoint& loc, double radius)
+{
+	AuDevelopmentNote note;
+	note.m_World = world;
+	note.m_Loc = loc;
+	note.m_Radius = radius;
+	QMutexLocker lock(&s_DevelopmentNoteLock);
+	if(s_DevelopmentNotes.size() < DEVELOPMENT_NOTES)
+		s_DevelopmentNotes.append(note);
+	else
+		s_DevelopmentNotes[s_DevelopmentNoteSerial % DEVELOPMENT_NOTES] = note;
+	s_DevelopmentNoteSerial++;
+}
+
+bool AuDevelopmentNotesSince(int& serial, QVector<AuDevelopmentNote>& notes)
+{
+	QMutexLocker lock(&s_DevelopmentNoteLock);
+	int now = s_DevelopmentNoteSerial;
+	if(serial == INT_MIN || serial > now)
+	{
+		serial = now;
+		return true;
+	}
+	bool complete = now - serial <= s_DevelopmentNotes.size();
+	for(int n = complete ? serial : now - s_DevelopmentNotes.size(); n < now; n++)
+		notes.append(s_DevelopmentNotes[n % DEVELOPMENT_NOTES]);
+	serial = now;
+	return complete;
+}
+
 void DaWorldLL::BuildingChanged(const AuMatrix4x4& bldM, double radius, AuGLModelMaker& mm)
 {
-	Q_UNUSED(bldM);
-	Q_UNUSED(radius);
 	Q_UNUSED(mm);
+	AuAddDevelopmentNote(Id(), bldM.Translation(), radius);
 	ClearMaps();
 }
 

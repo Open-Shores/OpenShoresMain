@@ -2375,24 +2375,7 @@ void AuDesignerView::paintGL()
 		AuGlobal::KeepLogsOpen();
 	}
 
-	static AuTimedGate s_CoveredRead;
-	static bool s_Covered = false;
-	if(s_CoveredRead.Due())
-	{
-		s_Covered = false;
-		const QRect mine(mapToGlobal(QPoint(0, 0)), size());
-		const QWidgetList tops = QApplication::topLevelWidgets();
-		for(QWidgetList::const_iterator wi = tops.cbegin(); wi != tops.cend() && !s_Covered; wi++)
-		{
-			const QWidget* top = *wi;
-			if(top == window() || !top->isVisible() || top->isMinimized() || top->windowOpacity() < 1. ||
-					top->testAttribute(Qt::WA_TranslucentBackground) || !top->parentWidget() ||
-					top->parentWidget()->window() != window())
-				continue;
-			s_Covered = top->geometry().contains(mine);
-		}
-	}
-	bool background = minimized || s_Covered || QGuiApplication::applicationState() != Qt::ApplicationActive;
+	bool background = minimized || QGuiApplication::applicationState() != Qt::ApplicationActive;
 	int frameCap = s_FrameCap;
 	if(background && (frameCap <= 0 || BACKGROUND_FRAME_CAP < frameCap))
 		frameCap = BACKGROUND_FRAME_CAP;
