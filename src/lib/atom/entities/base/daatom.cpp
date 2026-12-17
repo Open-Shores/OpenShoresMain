@@ -179,6 +179,7 @@ DaAtom::DaAtom(const DaAtom &rhs) : QObject()
 	else
 		m_Environ = 0;
 	m_EnvironState = rhs.m_EnvironState;
+	m_EnvironStale.storeRelease(rhs.m_EnvironStale.loadAcquire());
 	m_EnvVector = rhs.m_EnvVector;
 	m_Illumination = rhs.m_Illumination;
 	rhs.m_EnvironLock.unlock();
@@ -2491,6 +2492,135 @@ bool LongStepOutOfReach(const DaAtom* peer, const AuBox& ext, const AuPoint& fro
 }
 }
 
+namespace
+{
+int PeerCullSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_PEER_CULL") ?
+			qEnvironmentVariableIntValue("AU_PEER_CULL") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+const qint64 kPeerCullBoundMs = 1000;
+
+struct PeerCullBound
+{
+	AuPoint								m_Min;
+	AuPoint								m_Max;
+	AuPoint								m_Loc;
+	qint64								m_At = 0;
+};
+
+struct PeerCullStats
+{
+	quint64								m_Tests = 0;
+	quint64								m_Skipped = 0;
+	quint64								m_Mismatches = 0;
+	QHash<AuId, PeerCullBound>			m_Bounds;
+	QElapsedTimer						m_Clock;
+	qint64								m_Report = 0;
+};
+thread_local PeerCullStats t_PeerCull;
+
+qint64 PeerCullNow()
+{
+	PeerCullStats& s = t_PeerCull;
+	if(!s.m_Clock.isValid())
+		s.m_Clock.start();
+	return s.m_Clock.elapsed();
+}
+
+void PeerCullReport()
+{
+	PeerCullStats& s = t_PeerCull;
+	const qint64 now = PeerCullNow();
+	if(now - s.m_Report < 60000)
+		return;
+	qInfo() << "PeerCull mode" << PeerCullSetting() << "tests" << s.m_Tests << "skipped" << s.m_Skipped << "mismatches"
+		<< s.m_Mismatches << "bounds" << s.m_Bounds.size();
+	s.m_Tests = s.m_Skipped = 0;
+	s.m_Report = now;
+	for(QHash<AuId, PeerCullBound>::iterator it = s.m_Bounds.begin(); it != s.m_Bounds.end(); )
+	{
+		if(now - it->m_At > 60000)
+			it = s.m_Bounds.erase(it);
+		else
+			it++;
+	}
+}
+
+bool PeerCullMakeBound(DaBd* bd, const AuPoint& loc, PeerCullBound& out)
+{
+	AuBox ext;
+	if(!bd->RoughExtentsWithShields(ext))
+		return false;
+	AuPoint mn, mx;
+	ext.GetMinMax(mn, mx);
+	const double pad = 50 + 5*FeetPerMeter();
+	mn -= AuPoint(pad, pad, pad);
+	mx += AuPoint(pad, pad, pad);
+	AuBox box;
+	box.SetFromMinMax(mn, mx);
+	box.Transform(bd->Transform());
+	box.GetMinMax(out.m_Min, out.m_Max);
+	out.m_Loc = loc;
+	return true;
+}
+
+bool PeerCullSkip(DaAtom* peer, const AuBox& moveExt, const AuPoint& nuloc)
+{
+	DaBd* bd = dynamic_cast<DaBd*>(peer);
+	if(!bd || bd->IndustryId() == IID_Fence || !bd->IsDesignDataCacheValid())
+		return false;
+	PeerCullStats& s = t_PeerCull;
+	const qint64 now = PeerCullNow();
+	const AuPoint loc = peer->Location();
+	QHash<AuId, PeerCullBound>::iterator it = s.m_Bounds.find(peer->Id());
+	if(it == s.m_Bounds.end() || now - it->m_At > kPeerCullBoundMs || !it->m_Loc.FuzzyEquals(loc))
+	{
+		PeerCullBound b;
+		if(!PeerCullMakeBound(bd, loc, b))
+		{
+			s.m_Bounds.remove(peer->Id());
+			return false;
+		}
+		b.m_At = now;
+		it = s.m_Bounds.insert(peer->Id(), b);
+	}
+	const PeerCullBound& b = *it;
+	if(nuloc.x >= b.m_Min.x && nuloc.x <= b.m_Max.x && nuloc.y >= b.m_Min.y && nuloc.y <= b.m_Max.y &&
+			nuloc.z >= b.m_Min.z && nuloc.z <= b.m_Max.z)
+		return false;
+	AuPoint mn, mx;
+	moveExt.GetMinMax(mn, mx);
+	return mx.x < b.m_Min.x || mn.x > b.m_Max.x || mx.y < b.m_Min.y || mn.y > b.m_Max.y || mx.z < b.m_Min.z ||
+		mn.z > b.m_Max.z;
+}
+
+struct PeerCullCheck
+{
+	DaAtom*&							m_Hit;
+	DaAtom*								m_Peer;
+	DaAtom*								m_Before;
+	const DaAtom*						m_Mover;
+
+	PeerCullCheck(DaAtom*& hit, DaAtom* peer, const DaAtom* mover) :
+		m_Hit(hit), m_Peer(peer), m_Before(hit), m_Mover(mover)
+	{
+	}
+
+	~PeerCullCheck()
+	{
+		if(!m_Peer || m_Hit != m_Peer || m_Before == m_Peer)
+			return;
+		PeerCullStats& s = t_PeerCull;
+		if(s.m_Mismatches++ < 50)
+			qWarning() << "PeerCull MISMATCH peer" << m_Peer->Id().GetID() << m_Peer->Name() << "mover"
+				<< m_Mover->Id().GetID() << m_Mover->Name();
+	}
+};
+}
+
 DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, const AuPoint &foldloc, const AuPoint &fnuloc,
 		DaAtom*& pHit, AuPoint& hitLoc, AuPoint& hitNormal, const AuBox& fMoveExt)
 {
@@ -2506,6 +2636,7 @@ DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, con
 	DaAtomList subs;
 	pParent->ListNormalSubatoms(subs);
 	int collideFast = CollideFastSetting();
+	const int peerCull = PeerCullSetting();
 	for(DaAtomList::const_iterator it = subs.cbegin(); !collideFast && it != subs.cend(); it++)
 	{
 		DaAtom* pAtom = *it;
@@ -2527,6 +2658,19 @@ DaAtom::COLLISION_TYPE DaAtom::CheckCollisionRelativeToAtom(DaAtom* pParent, con
 			continue;
 		if(!pAtom->IsNormal())
 			continue;
+
+		bool culled = false;
+		if(peerCull && !checkPathBlocked)
+		{
+			culled = PeerCullSkip(pAtom, fMoveExt, fnuloc);
+			t_PeerCull.m_Tests++;
+			if(culled)
+				t_PeerCull.m_Skipped++;
+			PeerCullReport();
+			if(culled && peerCull == 1)
+				continue;
+		}
+		PeerCullCheck cullCheck(pHit, culled ? pAtom : 0, this);
 
 		// Check did atom "enter" a peer, e.g. through a doorway.
 		if(pAtom->CheckPeerJoin(foldloc, fnuloc, this))
@@ -3432,9 +3576,7 @@ void DaAtom::InvalidateEnvironment() const
 {
 	if(!m_Environ)
 		return;
-	m_EnvironLock.lockForWrite();
-	m_EnvironState = 0;		// No longer current.
-	m_EnvironLock.unlock();
+	m_EnvironStale.storeRelease(1);
 }
 
 const AuQueryEnvironment* DaAtom::LockEnvironmentQuery() const
@@ -3442,12 +3584,14 @@ const AuQueryEnvironment* DaAtom::LockEnvironmentQuery() const
 	Q_ASSERT(DoesQueryEnvironment());
 	// Check for current environment.
 	m_EnvironLock.lockForRead();
-	if(m_Environ && m_EnvironState)
+	if(m_Environ && m_EnvironState && !m_EnvironStale.loadAcquire())
 		return m_Environ;	// Environment is 1) current or 2) not current and someone else is rebuilding it.
 	m_EnvironLock.unlock();
 
 	// Set flag to indicate that I am doing the work to query the environment.
 	m_EnvironLock.lockForWrite();
+	if(m_EnvironStale.fetchAndStoreOrdered(0))
+		m_EnvironState = 0;
 	if(m_Environ && m_EnvironState)
 		return m_Environ;	// Someone beat me to it. Environment is 1) current or 2) not current and someone else is rebuilding it.
 	m_EnvironState = 2;		// I am creating the environment query. Others will now use the old data until I am finished.
@@ -3461,6 +3605,8 @@ const AuQueryEnvironment* DaAtom::LockEnvironmentQuery() const
 	if(m_Environ)
 		delete m_Environ;
 	m_Environ = qe;
+	if(m_EnvironStale.fetchAndStoreOrdered(0))
+		m_EnvironState = 0;
 
 	// Someone could have invalidated the environment data while I was performing the query. If so, let my state remain invalid. 
 	if(m_EnvironState == 2)
