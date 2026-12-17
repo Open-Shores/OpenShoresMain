@@ -777,6 +777,7 @@ private:
 	mutable QReadWriteLock				m_EnvironLock;
 	mutable AuQueryEnvironment*			m_Environ;
 	mutable int							m_EnvironState;			// 0=Not current, 1=current, 2=not current; renew in progress
+	mutable QAtomicInt					m_EnvironStale;
 	AuPoint								m_EnvVector;			// Movement vector relative to the environment.
 	mutable float						m_Illumination;			// Light intensity when scene atom is within atmosphere range of a
 																// planet, even if it doesn't have an atmosphere. Otherwise -1.
@@ -830,6 +831,7 @@ public:	// Construction
 		m_Effects = 0;
 		m_Environ = 0;
 		m_EnvironState = 0;	// not current
+		m_EnvironStale.storeRelease(0);
 		m_EnvTransformValid = false;
 		m_Ether = 0;
 		m_Illumination = 0;
