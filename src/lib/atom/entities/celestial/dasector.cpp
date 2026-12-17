@@ -1044,13 +1044,9 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 			AuPoint vt = tmodel.Project(relLoc);
 			if(vt.z > 0)
 				continue;	// Skipped star behind camera.
-			else
-			{
-				AuPoint vt2(vt);
-				vt2.Unit();
-				if(vt2.Dot(AuPoint(0,0,-1)) < .7071)
-					continue;
-			}
+			AuPoint ndc = farProjection.Project(vt);
+			if(ndc.x < -1.25 || ndc.x > 1.02 || ndc.y < -1.05 || ndc.y > 1.05)
+				continue;
 
 			QColor color;
 			if(((const DaSolarSystem*)((*sti).m_pA))->HasName())
