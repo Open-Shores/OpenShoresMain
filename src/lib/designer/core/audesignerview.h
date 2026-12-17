@@ -947,9 +947,7 @@ public:
 	void OldBuildingOpenFile(const QString& buildingFile);
 	void OldShipDesignEdited();
 	bool OldShipKeyPress(QKeyEvent* e);
-	bool OldShipMakeModel(bool blueprint = false, AuDesign** made = 0, bool compact = false);
-	void OldShipFinalizeWhen(const std::function<bool(const AuDesign&)>& ready, const std::function<void()>& then, int tries);
-	bool OldShipStudioDesignIs(const std::function<bool(const AuDesign&)>& test);
+	bool OldShipMakeModel(bool blueprint = false, AuDesign** made = 0, bool compact = false, bool toStudio = true);
 	void OldShipModeLeft();
 	void OldShipMouseMove(QMouseEvent* e);
 	void OldShipMousePress(QMouseEvent* e);

@@ -5,6 +5,8 @@
 #include "auapp.h"
 #include "auatomrenderinfo.h"
 #include "aubddesign.h"
+#include "aubddesignprops.h"
+#include "aubdfinalizedlg.h"
 #include "aubdreport.h"
 #include "audesignerapp.h"
 #include "auclientglobal.h"
@@ -14,6 +16,8 @@
 #include "augleffects.h"
 #include "auglobal.h"
 #include "auscdesign.h"
+#include "auscdesignprops.h"
+#include "auscfinalizedlg.h"
 #include "auscparts.h"
 #include "auscreport.h"
 #include "auutil.h"
@@ -837,7 +841,7 @@ bool AuDesignerView::OldShipAskToFinish()
 	return true;
 }
 
-bool AuDesignerView::OldShipMakeModel(bool blueprint, AuDesign** copy, bool compact)
+bool AuDesignerView::OldShipMakeModel(bool blueprint, AuDesign** copy, bool compact, bool toStudio)
 {
 	if(SceneContext() != SCENE_Designer)
 		return false;
@@ -929,6 +933,21 @@ bool AuDesignerView::OldShipMakeModel(bool blueprint, AuDesign** copy, bool comp
 		return false;
 	}
 
+	if(!toStudio)
+	{
+		if(copy)
+			*copy = design.Clone();
+		bool noteworthy = false;
+		for(int i = 0; i < log.size() && !noteworthy; i++)
+			noteworthy = AuOldShipPanel::IsLogLineNoteworthy(log[i]);
+		if(noteworthy)
+		{
+			AuOldShipLogDlg dlg(tr("Blueprint created. Review the following:"), log, auApp->Frame(), building);
+			auApp->Frame()->ExecDialog(dlg);
+		}
+		return true;
+	}
+
 	EndCommands();
 
 	if(!auApp->DesignerLoadedFromFile(design))
@@ -988,83 +1007,87 @@ void AuDesignerView::DesignerOldShipFinalize()
 	bool quick = mb.clickedButton() == asIs;
 	if(!quick && mb.clickedButton() != move)
 		return;
-	if(!panel->ConfirmPathsForFinalize() || !panel->ConfirmLoseChanges())
+	if(!panel->ConfirmPathsForFinalize())
 		return;
 
+	if(!quick)
+	{
+		if(!panel->ConfirmLoseChanges())
+			return;
+		if(OldShipMakeModel(true))
+			auDesignerApp->DesignerFrame()->SetOldShipMode(false);
+		return;
+	}
+
+	bool building = panel->IsBuilding();
 	AuDesign* blueprint = 0;
-	if(!OldShipMakeModel(true, &blueprint, quick && !panel->IsBuilding()
-				&& atoi(AuUtil::SceneVersion()) >= SimpleBlueprintSceneVersion))
+	if(!OldShipMakeModel(true, &blueprint, !building && atoi(AuUtil::SceneVersion()) >= SimpleBlueprintSceneVersion, false))
 		return;
-	QSharedPointer<AuDesign> bp(blueprint);
-	auDesignerApp->DesignerFrame()->SetOldShipMode(false);
-	if(!quick || !bp)
+	QScopedPointer<AuDesign> bp(blueprint);
+	if(!bp)
 		return;
 
-	AuPoint bpMin, bpMax;
-	bp->Parts().ModelExtents(bpMin, bpMax);
-	const DaDesignBase::DESIGNMODE mode = bp->Type() == AuDesign::BLUEPRINT_Building ? DaDesignBase::DESIGN_Building
-			: DaDesignBase::DESIGN_Spacecraft;
-	OldShipFinalizeWhen([this, bpMin, bp, mode](const AuDesign& studio)
-		{
-			if(studio.Type() != bp->Type() || m_DesignMode != mode)
-				return false;
-			AuPoint min, max;
-			studio.Parts().ModelExtents(min, max);
-			return (min - bpMin).Length() < 0.01;
-		},
-		[this, bp]()
-		{
-			if(!DesignerProperties(bp.data()))
-				return;
-			OldShipFinalizeWhen([bp](const AuDesign& studio)
-				{
-					QScopedPointer<AuDesign> probe(studio.Clone());
-					if(!probe)
-						return false;
-					probe->SetProperties(*bp);
-					return probe->Pack() == studio.Pack();
-				},
-				[this]() { DesignerFinalize(); }, 50);
-		}, 50);
-}
-
-void AuDesignerView::OldShipFinalizeWhen(const std::function<bool(const AuDesign&)>& ready, const std::function<void()>& then,
-		int tries)
-{
-	if(OldShipStudioDesignIs(ready))
+	if(building)
 	{
-		then();
-		return;
+		AuBdDesign* bd = dynamic_cast<AuBdDesign*>(bp.data());
+		if(!bd)
+			return;
+		AuBdDesignProps props(*bd, this);
+		if(props.exec() != QDialog::Accepted)
+			return;
+		bd->SetProperties(props.m_DesignRec);
 	}
-	if(tries <= 0)
+	else
 	{
-		QMessageBox mb(g_Au.ApplicationName(), tr("The blueprint is open in the editor but was not ready in "
-					"time. Use Blueprint Properties and Finalize from the Design menu."),
-				QMessageBox::Information, QMessageBox::Ok, QMessageBox::NoButton, QMessageBox::NoButton, auApp->Frame());
-		auApp->Frame()->ExecMessageBox(mb);
-		return;
+		AuScDesign* sc = dynamic_cast<AuScDesign*>(bp.data());
+		if(!sc)
+			return;
+		AuScDesignProps props(*sc, this);
+		if(props.exec() != QDialog::Accepted)
+			return;
+		sc->SetProperties(props.m_DesignRec);
 	}
-	QTimer::singleShot(200, this, [this, ready, then, tries]() { OldShipFinalizeWhen(ready, then, tries - 1); });
-}
 
-bool AuDesignerView::OldShipStudioDesignIs(const std::function<bool(const AuDesign&)>& test)
-{
-	bool is = false;
-	DaPerson* person;
-	LockSceneAtom(&person);
-	if(person)
+	AuId archId;
+	QString archName;
+	DaPerson* sceneAtom;
+	LockSceneAtom(&sceneAtom);
+	if(sceneAtom)
 	{
-		DaDesigner* env = person->FindParentDesignerInEnv();
-		if(env)
-		{
-			const AuDesign* studio = env->LockDesignForRead();
-			if(studio)
-				is = test(*studio);
-			env->UnlockDesign();
-		}
+		archId = sceneAtom->Id();
+		archName = sceneAtom->Name();
 	}
 	UnlockSceneAtom();
-	return is;
+	if(archId.IsNull())
+		return;
+
+	QImage thumb = grabFramebuffer().convertToFormat(QImage::Format_RGB32).scaled(256, 256, Qt::KeepAspectRatio,
+			Qt::SmoothTransformation);
+	bool sizeOk = true;
+	if(building)
+	{
+		AuBdFinalizeDlg dlg(*bp, thumb, archId, archName, this);
+		if(auApp->Frame()->ExecDialog(dlg) == QDialog::Accepted)
+			sizeOk = dlg.IsAssembly() ? auApp->DesignerLibraryFinalizeAssembly(dlg.Design())
+					: auApp->DesignerLibraryFinalizeDesign(dlg.Design(), dlg.DesignId());
+		m_FinalizeReport = dlg.Report();
+	}
+	else
+	{
+		AuScFinalizeDlg dlg(*bp, thumb, archId, archName, this);
+		if(auApp->Frame()->ExecDialog(dlg) == QDialog::Accepted)
+			sizeOk = dlg.IsAssembly() ? auApp->DesignerLibraryFinalizeAssembly(dlg.Design())
+					: auApp->DesignerLibraryFinalizeDesign(dlg.Design(), dlg.DesignId());
+		m_FinalizeReport = dlg.Report();
+	}
+	if(!sizeOk)
+	{
+		QMessageBox tooBig(g_Au.ApplicationName(), building
+				? tr("The blueprint data is too large. The finalized building design cannot be sent to the server. ")
+				: tr("The blueprint data is too large. The finalized spacecraft design cannot be sent to the server. "),
+				QMessageBox::Warning, QMessageBox::Ok, QMessageBox::NoButton, QMessageBox::NoButton, auApp->Frame());
+		auApp->Frame()->ExecMessageBox(tooBig);
+	}
 }
 
 void AuDesignerView::DesignerImportOldShip()
