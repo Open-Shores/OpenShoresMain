@@ -660,6 +660,9 @@ void AuBldStore::ListCargo(DaBd* bdOp, quint32 buyerEmpire, QListWidget* lw)
 		}
 	}
 
+	if(m_BuyCountSpin->hasFocus() || m_OfferCountSpin->hasFocus())
+		return;
+
 	// Watch for changes.
 	// Insure we have the empire and specie data loaded for all items in cargo, not including items in containers.
 	{

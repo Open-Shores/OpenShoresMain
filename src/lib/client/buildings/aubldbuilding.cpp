@@ -872,6 +872,9 @@ void AuBldBuilding::ListCargo(DaBd* bdOp, QListWidget* lw)
 	QList<COMMODITYID> cidFilter;
 	g_Au.m_CommodityArray.ListFilterCommodities(cidFilter, m_Filter);
 
+	if(m_BuyCountSpin->hasFocus())
+		return;
+
 	// Watch for changes.
 	// Insure we have the empire and specie data loaded for all items in cargo, not including items in containers.
 	{
