@@ -1249,6 +1249,142 @@ namespace
 thread_local QHash<const DaSc*, QVarLengthArray<DaDesigner*, 2> > t_ScDesignLocks;
 }
 
+namespace
+{
+struct ScIndexEntry
+{
+	quint32								m_DesignId = 0;
+	AuScPartsIndex						m_Index;
+	int									m_VoidHint = 0;
+};
+
+struct ScIndexCache
+{
+	QHash<const AuScDesign*, ScIndexEntry>	m_Hash;
+	int									m_Generation = -1;
+	quint64								m_Calls = 0;
+	quint64								m_Builds = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local ScIndexCache t_ScIndex;
+
+int ScIndexSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_SC_INDEX") ? qEnvironmentVariableIntValue("AU_SC_INDEX") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+int ScIndexMode(const DaSc* sc)
+{
+	int setting = ScIndexSetting();
+	if(!setting)
+		return 0;
+	QHash<const DaSc*, QVarLengthArray<DaDesigner*, 2> >::const_iterator held = t_ScDesignLocks.constFind(sc);
+	if(held == t_ScDesignLocks.cend() || (*held).isEmpty() || (*held).last())
+		return 0;
+	return setting;
+}
+
+ScIndexEntry& ScIndexFind(const AuScDesign* scd)
+{
+	ScIndexCache& c = t_ScIndex;
+	int generation = g_Au.ScDesignGeneration();
+	if(generation != c.m_Generation || c.m_Hash.size() > 256)
+	{
+		c.m_Hash.clear();
+		c.m_Generation = generation;
+	}
+	if(!c.m_Report.isValid())
+		c.m_Report.start();
+	else if(c.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "ScIndex mode" << ScIndexSetting() << "calls" << c.m_Calls << "builds" << c.m_Builds << "mismatches"
+			<< c.m_Mismatches << "held" << c.m_Hash.size();
+		c.m_Calls = c.m_Builds = 0;
+		c.m_Report.restart();
+	}
+	c.m_Calls++;
+	QHash<const AuScDesign*, ScIndexEntry>::iterator it = c.m_Hash.find(scd);
+	if(it == c.m_Hash.end() || (*it).m_DesignId != scd->Id())
+	{
+		ScIndexEntry e;
+		e.m_DesignId = scd->Id();
+		scd->Parts().BuildIndex(e.m_Index);
+		c.m_Builds++;
+		it = c.m_Hash.insert(scd, e);
+	}
+	return *it;
+}
+
+inline bool ScIndexSameD(double a, double b)
+{
+	return a == b || (qIsNaN(a) && qIsNaN(b));
+}
+
+inline bool ScIndexSame(const AuPoint& a, const AuPoint& b)
+{
+	return ScIndexSameD(a.x, b.x) && ScIndexSameD(a.y, b.y) && ScIndexSameD(a.z, b.z);
+}
+
+bool ScIndexSame(const AuMatrix4x4& a, const AuMatrix4x4& b)
+{
+	for(int i = 0; i < 16; i++)
+		if(!ScIndexSameD(a[i], b[i]))
+			return false;
+	return true;
+}
+
+void ScIndexMismatch(const char* what, const DaSc* sc)
+{
+	ScIndexCache& c = t_ScIndex;
+	if(c.m_Mismatches++ < 50)
+		qWarning() << "ScIndex MISMATCH" << what << "ship" << sc->Id().GetID() << sc->Name();
+}
+
+bool ScIndexPath(const DaSc* sc, const AuScDesign* scd, const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitLoc,
+		AuPoint& hitNormal, const AuDoorStateHash& doors, const AuLandingGearStateHash& gear, const AuLiftHash& lifts)
+{
+	int mode = ScIndexMode(sc);
+	if(!mode)
+		return scd->IsPathBlocked(oloc, nloc, hitLoc, hitNormal, doors, gear, lifts);
+	ScIndexEntry& e = ScIndexFind(scd);
+	AuPoint fastHit(hitLoc);
+	AuPoint fastNormal(hitNormal);
+	bool fast = scd->Parts().IsPathBlocked(oloc, nloc, fastHit, fastNormal, doors, gear, lifts, e.m_Index, e.m_VoidHint);
+	if(mode == 1)
+	{
+		hitLoc = fastHit;
+		hitNormal = fastNormal;
+		return fast;
+	}
+	bool slow = scd->IsPathBlocked(oloc, nloc, hitLoc, hitNormal, doors, gear, lifts);
+	if(slow != fast || !ScIndexSame(hitLoc, fastHit) || !ScIndexSame(hitNormal, fastNormal))
+		ScIndexMismatch("path", sc);
+	return slow;
+}
+
+bool ScIndexLadder(const DaSc* sc, const AuScDesign* scd, const AuPoint& loc, AuMatrix4x4& mLadder,
+		const AuDoorStateHash& doors, const AuLandingGearStateHash& gear, const AuLiftHash& lifts)
+{
+	int mode = ScIndexMode(sc);
+	if(!mode)
+		return scd->FindLadderToGrab(loc, mLadder, doors, gear, lifts);
+	ScIndexEntry& e = ScIndexFind(scd);
+	AuMatrix4x4 fastLadder(mLadder);
+	bool fast = scd->Parts().FindLadderToGrab(loc, fastLadder, doors, gear, lifts, e.m_Index, e.m_VoidHint);
+	if(mode == 1)
+	{
+		mLadder = fastLadder;
+		return fast;
+	}
+	bool slow = scd->FindLadderToGrab(loc, mLadder, doors, gear, lifts);
+	if(slow != fast || !ScIndexSame(mLadder, fastLadder))
+		ScIndexMismatch("ladder", sc);
+	return slow;
+}
+}
+
 const AuScDesign* DaSc::LockDesign() const
 {
 	// Get my parent design environment, if any. I could be a preview of a design in progress.
@@ -1685,7 +1821,7 @@ bool DaSc::CanGrabLadder(const DaAtom& who, const AuPoint& loc, AuMatrix4x4& mLa
 	m_DesignLock.lockForRead();
 	const AuScDesign* scd = LockDesign();
 	if(scd)
-		foundLadder = scd->FindLadderToGrab(loc, mLadder, m_DoorStates, m_LandingGearStates, m_Lifts);
+		foundLadder = ScIndexLadder(this, scd, loc, mLadder, m_DoorStates, m_LandingGearStates, m_Lifts);
 	else
 		foundLadder = false;
 	UnlockDesign();
@@ -1741,7 +1877,7 @@ bool DaSc::CheckChildExit(const AuPoint &oldloc, const AuPoint &nuloc, const DaA
 		m_DesignLock.lockForRead();
 		const AuScDesign* scd = LockDesign();
 		if(scd)
-			foundLadder = scd->FindLadderToGrab(nuloc, mLadder, m_DoorStates, m_LandingGearStates, m_Lifts);
+			foundLadder = ScIndexLadder(this, scd, nuloc, mLadder, m_DoorStates, m_LandingGearStates, m_Lifts);
 		else
 			foundLadder = false;
 		UnlockDesign();
@@ -7375,7 +7511,7 @@ bool DaSc::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint& hitL
 	m_DesignLock.lockForRead();
 	const AuScDesign* scd = LockDesign();
 	if(scd)
-		is = scd->IsPathBlocked(oloc, nloc, hitLoc, hitNormal, m_DoorStates, m_LandingGearStates, m_Lifts);
+		is = ScIndexPath(this, scd, oloc, nloc, hitLoc, hitNormal, m_DoorStates, m_LandingGearStates, m_Lifts);
 	else
 		is = false;
 	UnlockDesign();

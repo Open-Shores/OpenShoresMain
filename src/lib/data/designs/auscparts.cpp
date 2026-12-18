@@ -5092,6 +5092,209 @@ bool AuScParts::IsPathBlocked(const AuPoint& fromLoc, const AuPoint& toLoc, AuPo
 	return false;	// Movement not blocked.
 }
 
+static bool IndexHasNaN(const AuPoint& p)
+{
+	return qIsNaN(p.x) || qIsNaN(p.y) || qIsNaN(p.z);
+}
+
+static bool IndexAnyVoid(const AuScPartsIndex& index, int& voidHint, const AuPoint& loc, const AuPoint& zoneLoc,
+		const AuDoorStateHash& doorStates, const AuLandingGearStateHash& landingGearStates, const AuLiftHash& liftStops)
+{
+	const int n = index.m_Voids.size();
+	if(voidHint < 0 || voidHint >= n)
+		voidHint = 0;
+	for(int k = 0; k < n; k++)
+	{
+		int i = voidHint + k;
+		if(i >= n)
+			i -= n;
+		const AuScPartsIndex::Entry& e = index.m_Voids.at(i);
+		if(e.m_Part->IsOmitted())
+			continue;
+		if(e.m_Part->IsInsideVoid(e.m_Id, loc, doorStates, landingGearStates, liftStops) ||
+				e.m_Part->InBuildZone(zoneLoc, d_BuildZoneHeight))
+		{
+			voidHint = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+void AuScParts::BuildIndex(AuScPartsIndex& index) const
+{
+	index = AuScPartsIndex();
+	AuLandingGearStateHash noGear;
+	for(const_iterator pi = cbegin(); pi != cend(); pi++)
+	{
+		AuScPart* part = *pi;
+		AuScPartsIndex::Entry e;
+		e.m_Id = pi.key();
+		e.m_Part = part;
+		bool gear = dynamic_cast<const AuScLandingGear*>(part) != 0;
+		bool hull = dynamic_cast<const AuScHull*>(part) != 0;
+		if(gear || dynamic_cast<const AuScOldPlan*>(part))
+			index.m_HullLive.append(e);
+		else if(hull && !part->IsOmitted())
+		{
+			AuPoint pmin, pmax;
+			if(part->HullExtents(e.m_Id, pmin, pmax, noGear))
+			{
+				if(IndexHasNaN(pmin) || IndexHasNaN(pmax))
+					index.m_HullExact = false;
+				if(!index.m_HullAny)
+				{
+					index.m_HullMin = pmin;
+					index.m_HullMax = pmax;
+					index.m_HullAny = true;
+				}
+				else
+				{
+					index.m_HullMin = index.m_HullMin.Min(pmin);
+					index.m_HullMax = index.m_HullMax.Max(pmax);
+				}
+			}
+		}
+		if(dynamic_cast<const AuScBarrier*>(part))
+			index.m_Barriers.append(e);
+		if(dynamic_cast<const AuScVoid*>(part) || dynamic_cast<const AuScLift*>(part) || dynamic_cast<const AuScBuildZone*>(part))
+			index.m_Voids.append(e);
+		if(hull || gear || dynamic_cast<const AuScDoor*>(part) || dynamic_cast<const AuScWindow*>(part))
+			index.m_Solids.append(e);
+		if(dynamic_cast<const AuScPathLadder*>(part))
+			index.m_Ladders.append(e);
+	}
+}
+
+void AuScParts::HullExtents(AuPoint& min, AuPoint& max, const AuLandingGearStateHash& landingGearStates,
+		const AuScPartsIndex& index) const
+{
+	if(!index.m_HullExact)
+	{
+		HullExtents(min, max, landingGearStates);
+		return;
+	}
+	bool firstOne = !index.m_HullAny;
+	AuPoint rmin(index.m_HullMin);
+	AuPoint rmax(index.m_HullMax);
+	AuPoint pmin, pmax;
+	for(QVector<AuScPartsIndex::Entry>::const_iterator ei = index.m_HullLive.cbegin(); ei != index.m_HullLive.cend(); ei++)
+	{
+		if((*ei).m_Part->IsOmitted())
+			continue;
+		if(!(*ei).m_Part->HullExtents((*ei).m_Id, pmin, pmax, landingGearStates))
+			continue;
+		if(IndexHasNaN(pmin) || IndexHasNaN(pmax))
+		{
+			HullExtents(min, max, landingGearStates);
+			return;
+		}
+		if(firstOne)
+		{
+			rmin = pmin;
+			rmax = pmax;
+			firstOne = false;
+		}
+		else
+		{
+			rmin = rmin.Min(pmin);
+			rmax = rmax.Max(pmax);
+		}
+	}
+	if(firstOne)
+		return;
+	min = rmin;
+	max = rmax;
+}
+
+bool AuScParts::IsPathBlocked(const AuPoint& fromLoc, const AuPoint& toLoc, AuPoint& hitLoc, AuPoint& hitNormal,
+		const AuDoorStateHash& doorStates, const AuLandingGearStateHash& landingGearStates, const AuLiftHash& liftStops,
+		const AuScPartsIndex& index, int& voidHint) const
+{
+	AuPoint min,max;
+	HullExtents(min, max, landingGearStates, index);
+	min -= AuPoint(d_ObstructMargin, d_ObstructMargin, d_ObstructMargin);
+	max += AuPoint(d_ObstructMargin, d_ObstructMargin, d_ObstructMargin);
+	AuBox extbox(min, max);
+	typedef QVector<AuScPartsIndex::Entry>::const_iterator EntryIt;
+	if(fromLoc.FuzzyEquals(toLoc))
+	{
+		if(!extbox.IsPointInside(toLoc))
+			return false;
+
+		for(EntryIt ei = index.m_Barriers.cbegin(); ei != index.m_Barriers.cend(); ei++)
+		{
+			if((*ei).m_Part->IsOmitted())
+				continue;
+			if(!(*ei).m_Part->IsBarrier())
+				continue;
+			if((*ei).m_Part->IsPathBlocked((*ei).m_Id, fromLoc, toLoc, hitLoc, hitNormal, doorStates, landingGearStates,
+						liftStops))
+				return true;
+		}
+
+		if(!IndexAnyVoid(index, voidHint, toLoc, toLoc, doorStates, landingGearStates, liftStops))
+		{
+			for(EntryIt ei = index.m_Solids.cbegin(); ei != index.m_Solids.cend(); ei++)
+			{
+				if((*ei).m_Part->IsOmitted())
+					continue;
+				if((*ei).m_Part->IsBarrier())
+					continue;
+				if((*ei).m_Part->IsPathBlocked((*ei).m_Id, fromLoc, toLoc, hitLoc, hitNormal, doorStates, landingGearStates,
+							liftStops))
+					return true;
+			}
+		}
+	}
+	else
+	{
+		AuPoint int0, int1;
+		if(!extbox.SegmentIntersection(fromLoc, toLoc, int0, int1))
+		{
+			if(!extbox.IsPointInside(fromLoc) || !extbox.IsPointInside(toLoc))
+				return false;
+		}
+
+		double dist = fromLoc.Distance(toLoc);
+		int steps = ceil(dist);
+		AuPoint stepLoc(fromLoc);
+		AuPoint stepVec = toLoc - fromLoc;
+		if(steps > 1)
+			stepVec /= steps;
+		for(int step=0; step<steps; step++)
+		{
+			stepLoc += stepVec;
+
+			for(EntryIt ei = index.m_Barriers.cbegin(); ei != index.m_Barriers.cend(); ei++)
+			{
+				if((*ei).m_Part->IsOmitted())
+					continue;
+				if(!(*ei).m_Part->IsBarrier())
+					continue;
+				if((*ei).m_Part->IsPathBlocked((*ei).m_Id, fromLoc, stepLoc, hitLoc, hitNormal, doorStates, landingGearStates,
+							liftStops))
+					return true;
+			}
+
+			if(!IndexAnyVoid(index, voidHint, stepLoc, toLoc, doorStates, landingGearStates, liftStops))
+			{
+				for(EntryIt ei = index.m_Solids.cbegin(); ei != index.m_Solids.cend(); ei++)
+				{
+					if((*ei).m_Part->IsOmitted())
+						continue;
+					if((*ei).m_Part->IsBarrier())
+						continue;
+					if((*ei).m_Part->IsPathBlocked((*ei).m_Id, fromLoc, stepLoc, hitLoc, hitNormal, doorStates,
+								landingGearStates, liftStops))
+						return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 bool AuScParts::IsInsideHullExtents(const AuPoint& loc) const
 {
 	AuPoint min,max;
@@ -7336,6 +7539,54 @@ bool AuScParts::FindLadderToGrab(const AuPoint& fromLoc, AuMatrix4x4& mLadder, c
 				foundLadder = true;
 				dist = d;				// Update distance to unblocked ladder.
 				mLadder = m;			// Update matrix of unblocked ladder.
+			}
+		}
+	}
+	return foundLadder;
+}
+
+bool AuScParts::FindLadderToGrab(const AuPoint& fromLoc, AuMatrix4x4& mLadder, const AuDoorStateHash& doorStates,
+		const AuLandingGearStateHash& landingGearStates, const AuLiftHash& liftStops, const AuScPartsIndex& index,
+		int& voidHint) const
+{
+	bool foundLadder = false;
+	double dist = FeetPerMeter();
+	AuMatrix4x4 m;
+	bool simple = OldPlan() != 0;
+	for(QVector<AuScPartsIndex::Entry>::const_iterator ei = index.m_Ladders.cbegin(); ei != index.m_Ladders.cend(); ei++)
+	{
+		AuScPart* part = (*ei).m_Part;
+		quint16 assid = part->AssociatedPartId();
+		if(assid)
+		{
+			QHash<quint16, quint8>::const_iterator gi = landingGearStates.m_States.find(assid);
+			if(gi != landingGearStates.m_States.cend())
+			{
+				if(!part->CompareAssociatedLandingGearState(*gi))
+					continue;
+			}
+			else
+			{
+				AuDoorStateHash::const_iterator di = doorStates.find(assid);
+				if(di != doorStates.cend())
+				{
+					if(!part->CompareAssociatedDoorState((*di).State()))
+						continue;
+				}
+			}
+		}
+
+		double d = dist;
+		if(part->FindLadder(fromLoc, m, d))
+		{
+			AuPoint toLoc = m.Translation();
+			AuPoint hitLoc, hitNormal;
+			if(simple || !IsPathBlocked(fromLoc, toLoc, hitLoc, hitNormal, doorStates, landingGearStates, liftStops, index,
+						voidHint))
+			{
+				foundLadder = true;
+				dist = d;
+				mLadder = m;
 			}
 		}
 	}
