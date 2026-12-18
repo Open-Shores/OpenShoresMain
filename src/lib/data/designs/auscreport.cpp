@@ -1147,6 +1147,19 @@ bool AuScReport::OkToManufacture(QStringList& msgs, const AuScDesign* design) co
 						break;
 					}
 				}
+				const QStringList stops = (*pi)->StopNames();
+				for(int si = 0; !anyInside && si < stops.size(); si++)
+				{
+					const AuMatrix4x4& stopM = (*pi)->StopMatrixAt(stops[si]);
+					for(QSet<quint32>::const_iterator vi = vertexIds.cbegin(); vi != vertexIds.cend(); vi++)
+					{
+						if(design->Parts().IsInsideObstructionModel(stopM.Project((*pi)->VertexLoc(*vi))))
+						{
+							anyInside = true;
+							break;
+						}
+					}
+				}
 
 				if(!anyInside)
 				{
