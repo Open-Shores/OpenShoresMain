@@ -172,6 +172,7 @@ void AuEther::DeleteEther()
 	for(QHash<DaAtom*, AuElapsedTimer>::iterator ti = m_Trash.begin(); ti != m_Trash.end(); ti++)
 		delete ti.key();
 	m_Trash.clear();
+	m_TrashOrder.clear();
 	m_TrashLock.unlock();
 
 	m_RunawayLock.lockForWrite();
@@ -238,6 +239,7 @@ void AuEther::AddAtomLocked(DaAtom* atom)
 			m_TrashLock.lock();
 			exAtom->SetTrash();
 			m_Trash.insert(exAtom, now);
+			m_TrashOrder.enqueue(qMakePair(exAtom, now));
 			m_TrashLock.unlock();
 		}
 
@@ -276,6 +278,7 @@ void AuEther::AddAtomLocked(DaAtom* atom)
 			m_TrashLock.lock();
 			exAtom->SetTrash();
 			m_Trash.insert(exAtom, now);
+			m_TrashOrder.enqueue(qMakePair(exAtom, now));
 			m_TrashLock.unlock();
 		}
 
@@ -759,6 +762,7 @@ void AuEther::TrashAtom(const AuId& delId)
 					.arg((*di)->AtomTypeName()));
 		(*di)->SetTrash();
 		m_Trash.insert(*di, now);
+		m_TrashOrder.enqueue(qMakePair(*di, now));
 	}
 	m_TrashLock.unlock();
 }
@@ -792,6 +796,7 @@ void AuEther::TrashAtoms(const DaAtomList& trashAtoms)
 					.arg((*di)->AtomTypeName()));
 		(*di)->SetTrash();
 		m_Trash.insert(*di, now);
+		m_TrashOrder.enqueue(qMakePair(*di, now));
 	}
 	m_TrashLock.unlock();
 }
@@ -804,23 +809,54 @@ size_t AuEther::DeleteTrashAtom()
 	// Find an atom that is ready for deletion.
 	DaAtom* atom = 0;
 	m_TrashLock.lock();
-	for(QHash<DaAtom*, AuElapsedTimer>::iterator ti = m_Trash.begin(); ti != m_Trash.end(); ti++)
+	static const bool s_TrashScan = qEnvironmentVariableIntValue("AU_TRASH_SCAN") == 1;
+	if(s_TrashScan)
 	{
-		if((*ti).SecsTo(now) < rotSecs)
-			continue;					// Atom has not been in the trash long enough. Let it rot a little.
-
-		if(g_Au.InTickTockQueue(ti.key()->Id()))
+		m_TrashOrder.clear();
+		for(QHash<DaAtom*, AuElapsedTimer>::iterator ti = m_Trash.begin(); ti != m_Trash.end(); ti++)
 		{
-			// Reset the atom's rot timer so we don't delet it the instant the tick/tock threads are done with it.
-			*ti = now;
-			continue;
-		}
+			if((*ti).SecsTo(now) < rotSecs)
+				continue;					// Atom has not been in the trash long enough. Let it rot a little.
 
-		// The atom has rotted in the trash for a while and it is not being processed by a tick or tock thread. We can
-		// probably delet it safely from the heap.
-		atom = ti.key();
-		m_Trash.erase(ti);
-		break;							// Break out to delet the atom.
+			if(g_Au.InTickTockQueue(ti.key()->Id()))
+			{
+				// Reset the atom's rot timer so we don't delet it the instant the tick/tock threads are done with it.
+				*ti = now;
+				continue;
+			}
+
+			// The atom has rotted in the trash for a while and it is not being processed by a tick or tock thread. We can
+			// probably delet it safely from the heap.
+			atom = ti.key();
+			m_Trash.erase(ti);
+			break;							// Break out to delet the atom.
+		}
+	}
+	else
+	{
+		int budget = m_TrashOrder.size();
+		while(!m_TrashOrder.isEmpty() && budget-- > 0)
+		{
+			const QPair<DaAtom*, AuElapsedTimer> front = m_TrashOrder.head();
+			QHash<DaAtom*, AuElapsedTimer>::iterator ti = m_Trash.find(front.first);
+			if(ti == m_Trash.end() || !(*ti == front.second))
+			{
+				m_TrashOrder.dequeue();
+				continue;
+			}
+			if((*ti).SecsTo(now) < rotSecs)
+				break;
+			m_TrashOrder.dequeue();
+			if(g_Au.InTickTockQueue(ti.key()->Id()))
+			{
+				*ti = now;
+				m_TrashOrder.enqueue(qMakePair(ti.key(), now));
+				continue;
+			}
+			atom = ti.key();
+			m_Trash.erase(ti);
+			break;
+		}
 	}
 	size_t trashAtoms = m_Trash.size();	// We will return the number of atoms remaining in the trash.
 	m_TrashLock.unlock();

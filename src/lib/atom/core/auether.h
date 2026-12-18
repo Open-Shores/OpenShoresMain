@@ -11,6 +11,7 @@
 #include "auatom.h"
 #include "auid.h"
 #include <QHash>
+#include <QQueue>
 #include <QReadWriteLock>
 
 class AuAtomPos;
@@ -35,6 +36,7 @@ private:
 	mutable QHash<AuId, QReadWriteLock*>						m_SubatomLocks;	// Key = parentAtomId, value = lock for Subatoms rec
 	QMultiHash<AuId, AuAtomSet*>								m_Subatoms;		// Key = parentAtomId, value = subatom
 	QHash<DaAtom*, AuElapsedTimer>								m_Trash;		// Key = atom awaiting delete, value = when trashed
+	QQueue<QPair<DaAtom*, AuElapsedTimer> >						m_TrashOrder;
 	QMutex														m_TrashLock;	// Guards the trash receptacle.
 
 public:	// Construction
