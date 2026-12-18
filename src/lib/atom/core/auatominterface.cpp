@@ -3815,6 +3815,8 @@ void AuAtomInterface::TransferSendMoney(const AuId& otherShipId, double amount)
 	DaVessel* otherShip = 0;
 	if(TransferSetup(otherShipId, &ship, &otherShip))
 	{
+		if(amount > ship->AccountBalance() && amount < ship->AccountBalance() + 1)
+			amount = ship->AccountBalance();
 		if(ship->AccountBalance() >= amount)
 		{
 			ship->DebitAccount(amount);
@@ -3902,6 +3904,8 @@ void AuAtomInterface::TransferTakeMoney(const AuId& otherShipId, double amount)
 	DaVessel* otherShip = 0;
 	if(TransferSetup(otherShipId, &ship, &otherShip))
 	{
+		if(amount > otherShip->AccountBalance() && amount < otherShip->AccountBalance() + 1)
+			amount = otherShip->AccountBalance();
 		if(otherShip->AccountBalance() >= amount)
 		{
 			otherShip->DebitAccount(amount);
