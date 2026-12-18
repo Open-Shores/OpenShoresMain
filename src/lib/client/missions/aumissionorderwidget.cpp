@@ -3371,13 +3371,13 @@ void AuMissionOrderWidget::EnableControls()
 
 		if(isAgent)
 			m_MinutesSpin->setToolTip(tr("<html>Seconds before self destruct. "
-						"A three minute minimum is imposed before self destructing. "
+						"A one minute minimum is imposed before self destructing. "
 						"<br><b>Agent Power</b> No minimum time when agent power is enabled. "
 						"0 results in immediate scuttle. "
 						"</html>"));
 		else
 			m_MinutesSpin->setToolTip(tr("<html>Seconds before self destruct. "
-						"A three minute minimum (180 sec.) is imposed before self destructing. "
+						"A one minute minimum (60 sec.) is imposed before self destructing. "
 						"</html>"));
 		m_MinutesLabel->setText(tr("Seconds Before Self Destruct"));
 		
@@ -4757,9 +4757,9 @@ AuMissionOrder* AuMissionOrderWidget::Order() const
 		if(isAgent)
 			return new AuMissionOrderScuttle((quint16)m_Minutes, execType);
 
-		// Impose a 3 minute minimum.
-		if(m_Minutes <= 3 * 60)
-			return new AuMissionOrderScuttle(3 * 60, execType);
+		// Impose a 1 minute minimum.
+		if(m_Minutes <= 60)
+			return new AuMissionOrderScuttle(60, execType);
 		else
 			return new AuMissionOrderScuttle((quint16)m_Minutes, execType);
 		break;

@@ -2536,9 +2536,9 @@ bool DpStationHelm::Tick(const AuElapsedTimer& last, const AuElapsedTimer& now, 
 							ship->DebitAccount(acctBalance);		// Debit the ship.
 						}
 
-						// Initiate self destruct sequence in 3 min.
+						// Initiate self destruct sequence in 1 min.
 						ship->MissionClear();	// Clear the previous mission, without notifying the pirate captain, if any.
-						ship->MissionAppendOrder(AuMissionOrderScuttle(3 * 60));
+						ship->MissionAppendOrder(AuMissionOrderScuttle(60));
 
 						// Notify crew and intercom that capture sequence has been completed.
 						const DgData& gd = g_Au.LockDataForRead();
@@ -2548,12 +2548,12 @@ bool DpStationHelm::Tick(const AuElapsedTimer& last, const AuElapsedTimer& now, 
 						QString text;
 						if(acctBalance > 0)
 							text = QObject::tr("Capture sequence completed. %L3%4 transferred to %1 of %2. "
-									"Flag of company vessel not changed. Self destruct sequence initiated, 30 seconds.")
+									"Flag of company vessel not changed. Self destruct sequence initiated, 60 seconds.")
 								.arg(person->Name()).arg(empireName).arg(acctBalance, 0,'f',0).arg(g_Au.CurrencySymbol());
 						else
 						{
 							text = QObject::tr("Capture sequence completed by %1 of %2. Ship's fund is empty. "
-									"Flag of company vessel not changed. Self destruct sequence initiated, 30 seconds.")
+									"Flag of company vessel not changed. Self destruct sequence initiated, 60 seconds.")
 								.arg(person->Name()).arg(empireName);
 						}
 
