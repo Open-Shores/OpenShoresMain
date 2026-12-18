@@ -31,6 +31,7 @@
 #include "dasector.h"
 #include "dasolarsystem.h"
 #include "dateleporter.h"
+#include "demanufacturingprocess.h"
 #include "davehicle.h"
 #include "daworldgasgiant.h"
 #include "daworldglobe.h"
@@ -17157,6 +17158,7 @@ int DaSc::EstimateRefit(const AuRefitShip& refit, double& estCost, quint32& estS
 		}
 		estCost += 1000;				// Minimum shop fee, in case the thing is tiny.
 		estCost *= (refit.m_MinQ+1);	// Labor gets expensive at higher Q.
+		estSeconds = (estSeconds + LABOR_PER_SEC - 1) / LABOR_PER_SEC;
 		estSeconds += 30;				// Minimum setup time.
 		result = 1;						// We made it successfully to the end.
 	}
