@@ -13310,7 +13310,7 @@ bool DaWorldLL::IsPathBlocked(const AuPoint& oloc, const AuPoint& nloc, AuPoint&
 {
 	// World does not block path if both locations are outside the atmosphere.
 	double nalt = InAtmosphereCGAltitude(nloc);
-	if(nalt == -10000 && InAtmosphereCGAltitude(oloc) == -10000)
+	if(nalt == -100000 && InAtmosphereCGAltitude(oloc) == -100000)
 		return false;
 
 	const DaMissile* missile = dynamic_cast<const DaMissile*>(toWho);
