@@ -16748,6 +16748,36 @@ static float BayBeamHitChance(const DaAtom* shooter, const DaAtom* target, doubl
 	return (float)MAX(MIN(.98, hit), .05);
 }
 
+namespace
+{
+QMutex s_TractorWaitLock;
+QHash<QPair<quint32, quint16>, qint64> s_TractorWait;
+
+bool TractorTargetStillDue(quint32 ship, quint16 bay)
+{
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	const QPair<quint32, quint16> key(ship, bay);
+	QMutexLocker lock(&s_TractorWaitLock);
+	QHash<QPair<quint32, quint16>, qint64>::iterator it = s_TractorWait.find(key);
+	if(it == s_TractorWait.end() || now - *it > 600000)
+	{
+		s_TractorWait.insert(key, now);
+		return true;
+	}
+	if(now - *it < 120000)
+		return true;
+	s_TractorWait.erase(it);
+	return false;
+}
+
+void TractorTargetFound(quint32 ship, quint16 bay)
+{
+	QMutexLocker lock(&s_TractorWaitLock);
+	if(!s_TractorWait.isEmpty())
+		s_TractorWait.remove(QPair<quint32, quint16>(ship, bay));
+}
+}
+
 void DaVessel::CycleBayWeapons()
 {
 	AuEther* ether = Ether();
@@ -16768,10 +16798,14 @@ void DaVessel::CycleBayWeapons()
 		DaAtom* target = system->FindIdRecursive(bayFired.m_Target);
 		if(!target)
 		{
+			if(bayFired.IsTractorAttached() && TractorTargetStillDue(Id().GetID(), which))
+				continue;
 			if(bayFired.IsTractor())
 				CancelWeaponBayFired(which);	// Tractor beam breaks when target cannot be found.
 			continue;	// Could not find the target atom in this system. It may have escaped before the weapon fired.
 		}
+		if(bayFired.IsTractor())
+			TractorTargetFound(Id().GetID(), which);
 		if(Is(target->ParentId()))
 		{
 			if(bayFired.IsTractor())
