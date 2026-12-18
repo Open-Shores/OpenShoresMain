@@ -35283,6 +35283,12 @@ void DaBd::RxRequestRepairAll(const AuCommRequestRepairAll* msg, DaVessel* ship,
 	quint16 workers = 0;
 	EstimateRepairCost(ship, noQ, shortQ, noSupply, enough, repairSecs, repairQ, workers);	// Estimate tells availability of parts.
 	unsigned int repairCost = EstimateRepairCostPossible(ship, repairSecs, repairQ);		// Estimate counts all usable parts.
+	if(workers > 1 && repairSecs)
+	{
+		repairSecs /= workers;
+		if(repairSecs < 10)
+			repairSecs = 10;
+	}
 	if(!workers)
 	{
 		if(!AuCommStdChannel::IsTradeChannel(msg->ChannelName()))
