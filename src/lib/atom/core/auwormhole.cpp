@@ -327,11 +327,11 @@ void AuWormhole::Render(const AuMatrix4x4& projection, const AuMatrix4x4& model,
 	if(!s_Wormhole)
 		CreateDeviceObjects(re, mc);
 
-	if(AuVolClouds::WormholeMode() == 1 && !IsStargate() && re.VolClouds())
+	if(AuVolClouds::WormholeMode() == 1 && re.VolClouds())
 	{
-		bool positive = m_Polarity == Positive;
+		bool positive = m_Polarity == Positive || m_Polarity == StargatePositive;
 		bool intergalactic = IsIntergalactic();
-		const GLuint art = positive ? g_TexPos : m_Polarity == Negative ? g_TexNeg : g_TexInt;
+		const GLuint art = positive ? g_TexPos : m_Polarity == Negative || m_Polarity == StargateNegative ? g_TexNeg : g_TexInt;
 		quint32 a = fromSystem, b = m_ToSystem.GetID();
 		quint32 lo = MIN(a, b), hi = MAX(b, a);
 		quint32 h = AuTerrainGen::Mix(lo*0x9e3779b9u ^ AuTerrainGen::Mix(hi + 0x632be5abu) ^ (intergalactic ? 0x85ebca6bu : 0u));
@@ -373,6 +373,16 @@ void AuWormhole::Render(const AuMatrix4x4& projection, const AuMatrix4x4& model,
 		{
 			sx = 2000.f*.75f;
 			sz = 1000.f*.75f;
+		}
+		else if(m_Polarity == StargatePositive)
+		{
+			sx = 1000.f;
+			sz = 1000.f;
+		}
+		else if(m_Polarity == StargateNegative)
+		{
+			sx = 500.f;
+			sz = 1000.f;
 		}
 		w.scale[0] = w.scale[1] = sx;
 		w.scale[2] = sz;
