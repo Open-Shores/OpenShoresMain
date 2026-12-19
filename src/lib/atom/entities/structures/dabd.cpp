@@ -32366,8 +32366,8 @@ void DaBd::RxHailRequest(const AuCommHailRequest* msg, DaVessel* ship, const AuI
 				DaBd* bank = dynamic_cast<DaBd*>(world->FindIdRecursive(empireBankId));
 				if(bank)
 				{
-					ship->DebitAccountSubsidyTax(ship->AccountBalanceSubsidyTax());
 					bank->CreditAccount(ship->AccountBalanceSubsidyTax(), AuBank::Gov_CreditTaxSubsidy);
+					ship->DebitAccountSubsidyTax(ship->AccountBalanceSubsidyTax());
 				}
 			}
 		}
