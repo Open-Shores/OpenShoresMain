@@ -1264,7 +1264,7 @@ void AuGameTexasHoldem::EvaluateWinner(QList<int>& winners) const
 					highestCard2 = highCard2[playerIndex];
 					highestKickers = kickers[playerIndex];
 				}
-				else if(!highestKickers.isEmpty())
+				else if(highCard2[playerIndex] == highestCard2 && !highestKickers.isEmpty())
 				{
 					// Player hand category and high card(s) are the same as the best hand found so far; compare kickers.
 					// When hand category matches, the number of kickers must also match.
@@ -1285,6 +1285,8 @@ void AuGameTexasHoldem::EvaluateWinner(QList<int>& winners) const
 							highestKickers = kickers[playerIndex];
 							break;
 						}
+						if(pki.key() < hki.key())
+							break;
 					}
 				}
 			}
@@ -1458,6 +1460,7 @@ void AuGameTexasHoldem::Hand(int playerIndex, const AuGamePlayingCard finalHand[
 	{
 		hand = StraightFlush;
 		highCard = (kindsOfCards.begin()+4).key();
+		highCard2 = AuGamePlayingCard::Ace;
 		highCard2 = AuGamePlayingCard::Ace;	// n/a
 		kickers.clear();	// No kickers. The hand uses all five of the cards.
 	}
@@ -1485,8 +1488,16 @@ void AuGameTexasHoldem::Hand(int playerIndex, const AuGamePlayingCard finalHand[
 		else
 		{
 			hand = FullHouse;
-			highCard = (kindsOfCards.begin()+1).key();
-			highCard2 = kindsOfCards.begin().key();
+			if(*(kindsOfCards.begin()) == 3)
+			{
+				highCard = kindsOfCards.begin().key();
+				highCard2 = (kindsOfCards.begin()+1).key();
+			}
+			else
+			{
+				highCard = (kindsOfCards.begin()+1).key();
+				highCard2 = kindsOfCards.begin().key();
+			}
 			kickers.clear();	// No kickers. The hand uses all five of the cards.
 		}
 	}
