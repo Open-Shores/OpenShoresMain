@@ -10063,6 +10063,7 @@ int DaWorldLL::TestBdLocation(INDUSTRYID lIID, quint32 empireOfBuilder, const Au
 	AuGlobeLLF cenLL;		// For forbidden zone test.
 	double maxRadius;		// For forbidden zone test.
 	AuPoint siteBoxRadius;
+	AuMatrix4x4 mSite(mBld);
 	if(bld)
 	{
 		// Calculate center of build site.
@@ -10077,6 +10078,7 @@ int DaWorldLL::TestBdLocation(INDUSTRYID lIID, quint32 empireOfBuilder, const Au
 		LLOfLoc(cenLL, siteCen);
 		siteBoxRadius = (siteMax - siteMin)/2;
 		maxRadius = siteBoxRadius.Length_2D();
+		mSite.Translate((siteMin + siteMax)/2);
 	}
 	else if(startLoc)
 	{
@@ -10096,7 +10098,7 @@ int DaWorldLL::TestBdLocation(INDUSTRYID lIID, quint32 empireOfBuilder, const Au
 	}
 
 	// Any enemy unit on the ground in the area blocks construction.
-	if(bld && EnemyUnitBlocksConstruction(mBld, siteBoxRadius, empireOfBuilder))
+	if(bld && EnemyUnitBlocksConstruction(mSite, siteBoxRadius, empireOfBuilder))
 		return 38;
 
 	// Test for zones that are off limits to constructions. See ringworld sections for examples of this, at ends and control center.
@@ -12209,9 +12211,9 @@ bool DaWorldLL::EnemyUnitBlocksConstruction(const AuMatrix4x4& mBld, const AuPoi
 			continue;
 		// Check location of enemy unit.
 		AuPoint eloc = mBld.UnProject(unit->Location());	// In the space of the building.
-		if(eloc.x > fabs(siteBoxRadius.x) ||
-				eloc.y > fabs(siteBoxRadius.y) ||
-				eloc.z > fabs(siteBoxRadius.z))
+		if(fabs(eloc.x) > fabs(siteBoxRadius.x) ||
+				fabs(eloc.y) > fabs(siteBoxRadius.y) ||
+				fabs(eloc.z) > fabs(siteBoxRadius.z))
 			continue;	// Unit location is outside the site box extents. Check Z to skip units on the other side of the world.
 		foundEnemy = true;	// Enemy unit is on the ground in the atmosphere.
 		break;
