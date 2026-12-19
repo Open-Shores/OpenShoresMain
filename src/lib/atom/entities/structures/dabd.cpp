@@ -12119,7 +12119,7 @@ void DaBd::CityCycle()
 							{
 								// Galaxy capital sends tribute to empire capital.
 								// Send tribute to the empire capital.
-								report.m_LastTribute = GovtAccountBalance() * .5;
+								report.m_LastTribute = bankMoney * .5;
 								DebitAccountGovtTribute(report.m_LastTribute);
 								emit CreditCityBank(report.m_LastTribute, empCapitol);
 							}
