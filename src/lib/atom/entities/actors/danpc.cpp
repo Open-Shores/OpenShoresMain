@@ -1274,7 +1274,7 @@ void DaNpc::TakeOrder(const AuCommPacket& msg, CITIZEN_ORDER order, const AuId& 
 		case ROLE_Crew:
 			// Base class quietly accepts the order.
 			DaCitizen::TakeOrder(msg, order, orderTarget, orderLoc, firstInGroup, orderText);
-			if(firstInGroup)
+			if(!firstInGroup)
 				break;	// Only the first in the group responds to the order.
 
 			if(msg.RecipientCount() > 1)
@@ -1379,7 +1379,7 @@ void DaNpc::TakeOrder(const AuCommPacket& msg, CITIZEN_ORDER order, const AuId& 
 		case ROLE_Troop:
 			// Base class quietly accepts the order.
 			DaCitizen::TakeOrder(msg, order, orderTarget, orderLoc, firstInGroup, orderText);
-			if(firstInGroup)
+			if(!firstInGroup)
 				break;	// Only the first in the group responds to the order.
 
 			if(msg.RecipientCount() > 1)
@@ -1491,7 +1491,7 @@ void DaNpc::TakeOrder(const AuCommPacket& msg, CITIZEN_ORDER order, const AuId& 
 			}
 			else
 				DaCitizen::TakeOrder(msg, order, orderTarget, orderLoc, firstInGroup, orderText);
-			if(firstInGroup)
+			if(!firstInGroup)
 				break;	// Only the first in the group responds to the order.
 
 			if(msg.RecipientCount() > 1)
@@ -1633,7 +1633,7 @@ void DaNpc::TakePosture(const AuCommPacket& msg, CITIZEN_POSTURE posture, bool f
 	case ROLE_Worker:
 	case ROLE_Passenger:
 		// Workers and passengers don't take posture changes from anybody.
-		if(firstInGroup)
+		if(!firstInGroup)
 			break;	// Only the first in the group responds to the posture change.
 
 		// Send a response to the person who gave me the posture change.
@@ -1667,7 +1667,7 @@ void DaNpc::TakePosture(const AuCommPacket& msg, CITIZEN_POSTURE posture, bool f
 
 		// Base class quietly accepts the posture change.
 		DaCitizen::TakePosture(msg, posture, firstInGroup);
-		if(firstInGroup)
+		if(!firstInGroup)
 			break;	// Only the first in the group responds to the posture change.
 
 		// Send a response to the person who gave me the posture change.
