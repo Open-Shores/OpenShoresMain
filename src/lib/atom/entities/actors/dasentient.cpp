@@ -9629,7 +9629,7 @@ void DaSentient::PilotVerticalLanding(DaVessel* ship)
 				double ete = altBelly / -speedF;	// sec to arrive at ground level
 				double stopTime = -speedF / accelF;				// sec to stop at altitude
 				if(stopTime > ete)
-					DoShipBrakeState(ship, brake, true);	// Hold the lateral/vertical brakes.
+					DoShipBrakeState(ship, true, brake);	// Hold the lateral/vertical brakes.
 				// Ship is descending too fast.
 				else
 				{
