@@ -13257,7 +13257,7 @@ AuItem* DaPerson::UseItemOnTarget(AuItem* item, const AuId& target, unsigned int
 								AuCombatResult result;
 								result.m_Damage1 = g_Au.Dice().Roll(1,10);
 
-								CombatApplyDamage(attacker, weapon, AuPoint(0,1), AuPoint(0,0), result);
+								creature->CombatApplyDamageLater(attacker, weapon, AuPoint(0,1), AuPoint(0,0), result);
 							}
 							creature->SetModified();
 							goodDeed = true;
@@ -13293,7 +13293,7 @@ AuItem* DaPerson::UseItemOnTarget(AuItem* item, const AuId& target, unsigned int
 								AuCombatResult result;
 								result.m_Damage1 = g_Au.Dice().Roll(1,10);
 
-								CombatApplyDamage(attacker, weapon, AuPoint(0,1), AuPoint(0,0), result);
+								creature->CombatApplyDamageLater(attacker, weapon, AuPoint(0,1), AuPoint(0,0), result);
 							}
 							creature->SetModified();
 							goodDeed = true;
