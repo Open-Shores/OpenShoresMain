@@ -4334,7 +4334,7 @@ DaVehicle* DaWorldLL::FindNewVehicle(COMMODITYID vehicleCID, unsigned int empire
 
 			// Found a building that could export the requested vehicle to the requestor.
 			bds.insert(bd, vehicle);
-			cityIds.AddIfUnique(inBdCity);
+			cityIds.AddIfUnique(bdCityId);
 			if(bdCityId == onSlabInCity)
 				inBdCity = true;
 			continue;
