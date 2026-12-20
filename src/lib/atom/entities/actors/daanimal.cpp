@@ -1706,15 +1706,13 @@ void DaAnimal::Look(DaAtom*& foodAtom, AuPoint& foodDir, float& foodRange, DaAto
 						const DaItem* item = dynamic_cast<const DaItem*>(pAtom);
 						if(item)
 						{
-							if(!item->IsStaticDisplay())
-							{
-								// Ignore static display items.
-							}
-							else if(dna.EcoRole() == ECO_Carnivore || dna.EcoRole() == ECO_Omnivore)
+							if(dna.EcoRole() == ECO_Carnivore || dna.EcoRole() == ECO_Omnivore)
 							{
 								// Carnivorous and omnivorous wild animals inside capsules are monsters. They are not distracted by
 								// food items. Domestic animals do not call this function.
 							}
+							else if(item->IsStaticDisplay() && !item->IsAvoidedByWildAnimals())
+								continue;
 							else if(item->FoodNutritionValue(dna.EcoRole()) ||			// Item is food
 									(dna.EcoRole() == ECO_Herbivore &&			// I am a herbivore and
 									 DbCommodity::IsFlowerPot(item->CommodityId()) &&	// item is a flower pot and
@@ -2363,11 +2361,7 @@ void DaAnimal::Look(DaAtom*& foodAtom, AuPoint& foodDir, float& foodRange, DaAto
 					{
 						// If an item is present, it might be recognized as food. This animal "sees" the item.
 						// Some items are seen as a threat, such as roaring fires and tepees.
-						if(!item->IsStaticDisplay())
-						{
-							// Ignore static display items.
-						}
-						else if(item->FoodNutritionValue(dna.EcoRole()))
+						if(!item->IsStaticDisplay() && item->FoodNutritionValue(dna.EcoRole()))
 						{
 							if(nearAvoidLoc && closestDist < 8)
 								continue;		// Ignore food in tents and fire pits.
