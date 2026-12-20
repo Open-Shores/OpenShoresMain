@@ -25317,7 +25317,7 @@ void DaSentient::DoOrderTransferCargoCategoryFrom(DaVessel* ship)
 			if(amt > ship->FuelWanted())
 				amt = ship->FuelWanted();
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the fuel.
 			AuItem* fuelItem = AuItem::Create(CID_Hydrogen, otherShip->FuelQuality(), otherShip->EmpireId(), amt);
@@ -25348,7 +25348,7 @@ void DaSentient::DoOrderTransferCargoCategoryFrom(DaVessel* ship)
 			if(amt > capWanted)
 				amt = capWanted;
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the electricity.
 			AuItem* fuelItem = AuItem::Create(CID_Electricity, 255, otherShip->EmpireId(), amt);
@@ -25380,7 +25380,7 @@ void DaSentient::DoOrderTransferCargoCategoryFrom(DaVessel* ship)
 			if(amt > spc)
 				amt = spc;
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the cargo.
 			AuItemHash cargo = otherShip->LockCargoForRead();
@@ -25442,7 +25442,7 @@ void DaSentient::DoOrderTransferCargoCategoryTo(DaVessel* ship)
 			if(amt > otherShip->FuelWanted())
 				amt = otherShip->FuelWanted();
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the fuel.
 			AuItem* fuelItem = AuItem::Create(CID_Hydrogen, ship->FuelQuality(), ship->EmpireId(), amt);
@@ -25473,7 +25473,7 @@ void DaSentient::DoOrderTransferCargoCategoryTo(DaVessel* ship)
 			if(amt > capWanted)
 				amt = capWanted;
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the electricity.
 			AuItem* fuelItem = AuItem::Create(CID_Electricity, 255, ship->EmpireId(), amt);
@@ -25505,7 +25505,7 @@ void DaSentient::DoOrderTransferCargoCategoryTo(DaVessel* ship)
 			if(amt > spc)
 				amt = spc;
 			if(!amt)
-				return;
+				continue;
 
 			// Transfer the cargo.
 			AuItemHash cargo = ship->LockCargoForRead();
