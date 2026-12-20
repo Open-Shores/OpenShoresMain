@@ -33800,7 +33800,7 @@ QMap<DeInvItemId, AuPriceOffer>::const_iterator DaBd::PriceOffer(const AuId& who
 	// Determine if I have made a recent price offer for the item.
 	DeInvItemId itemId(item.CommodityId(), item.Quality(), item.EmpireOfOrigin());
 	QMap<DeInvItemId, AuPriceOffer>::iterator pi = m_PriceOffers.find(itemId);
-	if(pi != m_PriceOffers.end() && (*pi).m_When.ElapsedMin() < 20)
+	if(pi != m_PriceOffers.end() && !(*pi).m_When.IsNull() && (*pi).m_When.ElapsedMin() < 20)
 	{
 		(*pi).m_When.restart();									// Refresh the offer time due to Ikkir exploit.
 		return pi;												// The offer is still fresh.
@@ -33828,6 +33828,14 @@ QMap<DeInvItemId, AuPriceOffer>::const_iterator DaBd::PriceOffer(const AuId& who
 	{
 		quint32 salesTax = (quint32)ceilf(taxRate * sellCost);
 		sellCost += salesTax;
+	}
+
+	for(QMap<DeInvItemId, AuPriceOffer>::iterator oi = m_PriceOffers.begin(); oi != m_PriceOffers.end();)
+	{
+		if((*oi).m_When.IsNull() || (*oi).m_When.ElapsedMin() >= 20)
+			oi = m_PriceOffers.erase(oi);
+		else
+			oi++;
 	}
 
 	// Remember that we made this price offer.
