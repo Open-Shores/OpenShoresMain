@@ -4511,12 +4511,22 @@ bool DaStar::TraverseWormhole(DaVessel* ship, const AuWormhole& wh, float entryA
 		weapon.m_w2.m_Effect = WE_Radiation;
 
 		AuCombatResult result;
-		int entryDegrees = (int)(entryAngle * RAD2DEGf);
+		float steepAngle = entryAngle < PIf ? entryAngle : PIf;
+		int entryDegrees = (int)(steepAngle * RAD2DEGf);
 		int dmgRange = ship->DesignHitsTotal() * entryDegrees / 180;
+		if(dmgRange < 1)
+			dmgRange = 1;
 		result.m_Damage1 = g_Au.Dice().Roll(1,dmgRange);
 		result.m_Damage2 = g_Au.Dice().Roll(1,dmgRange);
+		quint64 dmgTotal = (quint64)result.m_Damage1 + result.m_Damage2;
+		quint64 dmgCap = ship->DesignHitsTotal() / 4;
+		if(dmgTotal > dmgCap)
+		{
+			result.m_Damage1 = (quint32)(result.m_Damage1 * dmgCap / dmgTotal);
+			result.m_Damage2 = (quint32)(dmgCap - result.m_Damage1);
+		}
 
-		CombatApplyDamage(attacker, weapon, AuPoint(0,0), AuPoint(0,0), result);
+		ship->CombatApplyDamage(attacker, weapon, AuPoint(0,0), AuPoint(0,0), result);
 		if(result.m_IsDestroyed)
 			return true;				// Ship destroyed by wormhole.
 	}
