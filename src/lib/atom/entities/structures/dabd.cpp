@@ -40586,7 +40586,7 @@ bool DaBd::CommunityEatFood(ECOROLE workerEcoRole, quint32 foodToEat, bool& cons
 			foodToEat -= foodEaten;
 		if(liquorDrank)
 		{
-			liquorToDrink -= liquorDrank;
+			liquorToDrink = liquorDrank >= liquorToDrink ? 0 : liquorToDrink - liquorDrank;
 			consumedLiquor = true;
 		}
 		if(!foodToEat && !liquorToDrink)

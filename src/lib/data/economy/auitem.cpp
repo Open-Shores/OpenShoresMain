@@ -7082,7 +7082,7 @@ int AuItemHash::EatMeal(unsigned int foodToEat, ECOROLE ecoRole, unsigned int li
 	int drank = 0;					// Accumulate total intoxicant value drank.
 	if(liquorToDrink && totalLiquor)
 	{
-		float liquordist = (float)foodToEat / (float)totalLiquor;	// Intoxicant value consumption distribution.
+		float liquordist = (float)liquorToDrink / (float)totalLiquor;	// Intoxicant value consumption distribution.
 		if(liquordist >= 1.0)
 		{
 			// All liquor is drank.
