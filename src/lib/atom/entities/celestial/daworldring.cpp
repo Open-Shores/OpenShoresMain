@@ -1016,7 +1016,7 @@ void DaWorldRing::SensorScan(AuSensorBlipList& blips, const AuPoint& scannerLoc,
 		AuPoint sysLoc = parent->EnvLocation();
 		double ringRad = Location().Length();		// Radius of this ring.
 		AuPoint onRing = RingPlanePointSys(scannerLoc, ringRad);
-		double blipRange = onRing.Length();			// Distance to closest point on ring.
+		double blipRange = onRing.Distance(scannerLoc);			// Distance to closest point on ring.
 		bool inSensorRange = blipRange <= scannerSensorRange;
 
 		// A ring reports the center of the parent planet. This makes drawing the ring on the console easier.
