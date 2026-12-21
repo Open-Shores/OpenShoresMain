@@ -21856,7 +21856,7 @@ AuCourierCity DaBd::CourierCityInfo(const AuId& city)
 		info.m_Built |= bd->m_CourierBuilt;
 		for(int is=0; is<bd->m_CourierShipments.size(); is++)
 		{
-			const AuCourierShipment& shipment = bd->m_CourierShipments[is];
+			const AuCourierShipment& shipment = bd->m_CourierShipments.at(is);
 			if(shipment.m_VehicleCid == CID_CommercialShip)
 				info.m_ShipsOut++;
 			else if(shipment.m_VehicleCid == CID_Helicopter)
