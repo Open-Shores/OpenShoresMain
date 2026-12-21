@@ -11486,6 +11486,7 @@ void DaPerson::Insert(QSqlDatabase& db) const
 		QByteArray ba;
 		QDataStream out(&ba, QIODevice::WriteOnly);
 		out.setVersion(QDataStream::Qt_4_1);
+		m_ScriptLock.lock();
 		if(m_Script)
 		{
 			out << (quint8)1;
@@ -11493,6 +11494,7 @@ void DaPerson::Insert(QSqlDatabase& db) const
 		}
 		else
 			out << (quint8)0;
+		m_ScriptLock.unlock();
 		qa.addBindValue(ba);
 	}
 
@@ -11777,6 +11779,7 @@ void DaPerson::Update(QSqlDatabase& db) const
 		QByteArray ba;
 		QDataStream out(&ba, QIODevice::WriteOnly);
 		out.setVersion(QDataStream::Qt_4_1);
+		m_ScriptLock.lock();
 		if(m_Script)
 		{
 			out << (quint8)1;
@@ -11784,6 +11787,7 @@ void DaPerson::Update(QSqlDatabase& db) const
 		}
 		else
 			out << (quint8)0;
+		m_ScriptLock.unlock();
 		qa.addBindValue(ba);
 	}
 
