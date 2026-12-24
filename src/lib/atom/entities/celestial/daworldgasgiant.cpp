@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daworldgasgiant.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aufilever.h"
@@ -3245,7 +3246,7 @@ void DaWorldGasGiant::Insert(QSqlDatabase& db) const
 	if(system)
 		systemId = system->Id();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 
 	// Assemble an INSERT query based on the variable presense of vegetation, flora, and fauna data.
 	// Start with the static pieces of the INSERT query.
@@ -3400,7 +3401,7 @@ void DaWorldGasGiant::Update(QSqlDatabase& db) const
 		sq += ", fauna=?";
 	sq += QString(" WHERE id=%1;").arg(Id().GetID());
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -3514,9 +3515,8 @@ DaWorldGasGiant* DaWorldGasGiant::LoadSubatoms(AuEther& ether, QSqlDatabase& db,
 		sq += QString("id=%1;").arg(idToLoad.GetID());
 	else
 		sq += QString("idp=%1;").arg(parentId.GetID());
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_worldgasgiant");
 	while(qa.next())
 	{
 		DaWorldGasGiant *pnu = new DaWorldGasGiant;

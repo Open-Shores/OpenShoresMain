@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daworldglobe.h"
+#include "audbload.h"
 #include "auexpatmo.h"
 #include "auexppost.h"
 //
@@ -9539,7 +9540,7 @@ void DaWorldGlobe::Insert(QSqlDatabase& db) const
 	if(system)
 		systemId = system->Id();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 
 	// Assemble an INSERT query based on the variable presense of vegetation, flora, and fauna data.
 	// Start with the static pieces of the INSERT query.
@@ -9721,7 +9722,7 @@ void DaWorldGlobe::Update(QSqlDatabase& db) const
 		sq += ", fauna=?";
 	sq += QString(" WHERE id=%1;").arg(Id().GetID());
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -9875,9 +9876,8 @@ DaWorldGlobe* DaWorldGlobe::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const
 		sq += QString("id=%1;").arg(idToLoad.GetID());
 	else
 		sq += QString("idp=%1;").arg(parentId.GetID());
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_worldglobe");
 	while(qa.next())
 	{
 		DaWorldGlobe *pnu = new DaWorldGlobe;

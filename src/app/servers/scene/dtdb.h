@@ -22,6 +22,7 @@
 #include <QSemaphore>
 #include <QAtomicInteger>
 #include <QSet>
+#include <QElapsedTimer>
 #include <QThread>
 
 class AuEther;
@@ -388,6 +389,8 @@ private:
 	void InitEmpireCities(DgData& gd, QSqlDatabase& db);
 	void InitNextIds(QSqlDatabase& db);
 	void LoadAssignedAtoms();
+	bool LoadSliceOver(const QElapsedTimer& timer, int divide);
+	int LoadSectorsTogether(QSqlDatabase& db, GALAXY galaxyIdx, const QStringList& idsOrLocs, bool areIds);
 	void LoadChangedEmpires();
 	void LoadChangedSpecies();
 	void LoadChangedStories();
@@ -435,6 +438,7 @@ private:
 	QAtomicInteger<int>		m_FailedSaves;
 	QAtomicInteger<int>		m_SaveNowAsked;
 	QAtomicInteger<int>		m_CancelAsked;
+	bool					m_SaveBroken;
 	bool					m_SaveCanceled;
 	QSemaphore				m_semAlive;		// To know when I'm supposed to die.
 	Qt::HANDLE				m_ThreadId;

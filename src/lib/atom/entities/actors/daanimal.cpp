@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daanimal.h"
+#include "audbload.h"
 //
 #include "aucombat.h"
 #include "audice.h"
@@ -899,7 +900,7 @@ void DaAnimal::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Animal (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 			"timeCreate,timeModified,timeTock,timeDeath, name,allegiance,arenaTeam,conditions, "
@@ -985,7 +986,7 @@ void DaAnimal::Update(QSqlDatabase& db) const
 			"allegiance=?, arenaTeam=?, conditions=?, hunger=?, seatIndex=?, hp=?, pose=?, whichConsole=?, atRest=?, "
 			"vecX=?, vecY=?, vecZ=?, "
 			"stamina=?, minsToFullGrown=?, bodyQ=? WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1062,9 +1063,8 @@ DaAnimal* DaAnimal::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_animal");
 	while(qa.next())
 	{
 		DaAnimal *pnu = new DaAnimal;

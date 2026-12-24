@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dasector.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "audice.h"
@@ -1264,7 +1265,7 @@ void DaSector::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Sector (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 			"timeCreate,timeModified,timeTock,timeDeath, name) VALUES "
 			"(?,?,?,?,?,?,?,?,?,?,?,?, ?);");
@@ -1305,7 +1306,7 @@ void DaSector::Update(QSqlDatabase& db) const
 	QString sq = QString("UPDATE a_Sector SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, "
 			"rotZ=?, timeModified=?, timeTock=?, timeDeath=?, name=? "
 			"WHERE id=%1;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1342,12 +1343,37 @@ void DaSector::Update(QSqlDatabase& db) const
 // 'idToLoad' is the parent galaxy id when 'atLoc' is not 0.
 // Returns 0 if 'idToLoadOrGalaxy' == 0 and 'atLoc' == 0, which loads all atoms subordinate to 'aParent'.
 // Returns address of loaded atom if 'idToLoadOrGalaxy' != 0 or 'atLoc' != 0 and it is successfully loaded.
-DaSector* DaSector::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, LOADSUBATOMS loadWhat,
-		const AuId& idToLoadOrGalaxy/*=AuId(0)*/, const AuPoint* atLoc/*=0*/)
+QString DaSector::LocKey(const AuPoint& loc)
 {
+	return QString("(%1::float8,%2::float8,%3::float8)").arg(loc.x).arg(loc.y).arg(loc.z);
+}
+
+QStringList DaSector::LoadTogether(AuEther& ether, QSqlDatabase& db, const AuId& galaxyId, LOADSUBATOMS loadWhat,
+		const QStringList& idsOrLocs, bool areIds)
+{
+	QStringList loadedIds;
+	if(idsOrLocs.isEmpty())
+		return loadedIds;
+	QString where;
+	if(areIds)
+		where = QString(" id IN (%1)").arg(idsOrLocs.join(','));
+	else
+		where = QString(" id IN (SELECT s.id FROM (VALUES %1) v(x,y,z) JOIN a_Sector s ON s.idp=%2 AND s.locX=v.x "
+				"AND s.locY=v.y AND s.locZ=v.z)").arg(idsOrLocs.join(',')).arg(galaxyId.GetID());
+	LoadSubatoms(ether, db, galaxyId, loadWhat, AuId(0), 0, where, &loadedIds);
+	return loadedIds;
+}
+
+DaSector* DaSector::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, LOADSUBATOMS loadWhat,
+		const AuId& idToLoadOrGalaxy/*=AuId(0)*/, const AuPoint* atLoc/*=0*/, const QString& where/*=QString()*/,
+		QStringList* loadedIds/*=0*/)
+{
+	QStringList sectorIds;
 	QString sq("SELECT id,locX,locY,locZ,rotX,rotY,rotZ,timeCreate,"
 			"timeModified,timeTock,timeDeath,name FROM a_Sector WHERE ");
-	if(atLoc)
+	if(!where.isEmpty())
+		sq += where;
+	else if(atLoc)
 	{
 		Q_ASSERT(!idToLoadOrGalaxy.IsNull());
 		sq += QString(" idp=%1").arg(idToLoadOrGalaxy.GetID());
@@ -1360,9 +1386,8 @@ DaSector* DaSector::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq);
 	while(qa.next())
 	{
 		DaSector *pnu = new DaSector;
@@ -1422,7 +1447,9 @@ DaSector* DaSector::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 			}
 
 			// Load subatoms of the nu atom AFTER adding it to its pnu parent.
-			if(loadWhat != LOAD_NoSubatoms)
+			if(!where.isEmpty())
+				sectorIds.append(QString::number(pnu->Id().GetID()));
+			else if(loadWhat != LOAD_NoSubatoms)
 			{
 				DaSolarSystem::LoadSubatoms(ether, db, pnu->Id(), loadWhat);
 				if(g_Au.m_LogMessages & LOG_Database)
@@ -1439,6 +1466,10 @@ DaSector* DaSector::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 		if(!idToLoadOrGalaxy.IsNull() || atLoc)
 			return pnu;
 	}
+	if(loadWhat != LOAD_NoSubatoms && !sectorIds.isEmpty())
+		DaSolarSystem::LoadSubatoms(ether, db, AuId(0), loadWhat, AuId(0), sectorIds.join(','));
+	if(loadedIds)
+		*loadedIds = sectorIds;
 	return 0;
 }
 

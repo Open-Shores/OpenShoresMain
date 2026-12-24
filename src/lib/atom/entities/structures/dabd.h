@@ -2582,6 +2582,9 @@ public:	// Methods
 	AuSpecies LivestockSpecies() const;
 
 	static DaBd* LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, const AuId& idToLoad=0);
+	static void ReportSavesCommitted(bool committed);
+	static void SetReportDeltaMode(int mode);
+	static void ReportDeltaCounts(quint64& full, quint64& delta);
 
 	// 'whichTurret' is the system which identifier of the turret to load, from DaCreature::ConsoleWhich.
 	void LoadTurretAmmunition(const AuItem& item, quint16 whichTurret);

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daperson.h"
+#include "audbload.h"
 #include "auatominterface.h"
 #include <QDateTime>
 //
@@ -11224,8 +11225,8 @@ static void PersonStoreLastSafe(const DaPerson& person, QSqlDatabase& db)
 	out.setVersion(QDataStream::Qt_5_0);
 	out << (quint8)1 << (quint32)safe.ParentId().GetID() << loc.x << loc.y << loc.z << rot.x << rot.y << rot.z;
 	QSqlQuery sp(QString(), db);
-	bool savepoint = sp.exec("SAVEPOINT lastsafe;");
-	QSqlQuery q(QString(), db);
+	bool savepoint = !AuDbBatch::Current() && sp.exec("SAVEPOINT lastsafe;");
+	AuDbStmt q(db);
 	q.prepare("UPDATE a_Person SET lastSafe=? WHERE id=?;");
 	q.addBindValue(ba);
 	q.addBindValue(person.Id().GetID());
@@ -11256,7 +11257,7 @@ void DaPerson::Insert(QSqlDatabase& db) const
 	}
 	m_PersonLock.unlock();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Person (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 				"timeCreate,timeModified,timeTock,timeDeath,"
@@ -11577,7 +11578,8 @@ void DaPerson::Update(QSqlDatabase& db) const
 			"memory=?, stats=?, log=?, logtime=?, script=?, domain=?, "
 			"mappos=?%2 "
 			"WHERE id=%1;").arg(Id().GetID()).arg(selfieField);
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
+	qa.setDirect(!selfieField.isEmpty());
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -11885,9 +11887,8 @@ DaPerson* DaPerson::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
 
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	if(!qa.exec())
+	AuDbQuery qa(db);
+	if(!AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_person"))
 		qWarning() << "DaPerson::LoadSubatoms FAILED. sq" << sq << "err" << qa.lastError();
 	while(qa.next())
 	{

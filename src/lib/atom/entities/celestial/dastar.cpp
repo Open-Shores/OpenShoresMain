@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dastar.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucombat.h"
@@ -4068,7 +4069,7 @@ void DaStar::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq = QString("INSERT INTO a_Star (id,idp, locX,locY,locZ, rotX,rotY,rotZ, timeCreate,timeModified,timeTock,"
 			"timeDeath, specType,specDec,specSize,radius,orbit,habZone,tempK,orbitZones) "
 			"VALUES (?,?, ?,?,?, ?,?,?, ?,?,?,?, ?,?,?,?,?,?,?,?);");
@@ -4117,7 +4118,7 @@ void DaStar::Update(QSqlDatabase& db) const
 
 	QString sq = QString("UPDATE a_Star SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, rotZ=?, timeModified=?, "
 			"timeTock=?, timeDeath=? WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -4163,9 +4164,8 @@ DaStar* DaStar::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& paren
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_star");
 	QList<DaStar*> loaded;
 	while(qa.next())
 	{

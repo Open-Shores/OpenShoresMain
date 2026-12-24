@@ -57,6 +57,55 @@
 #include <signal.h>
 #include <typeinfo>			// for bad_cast
 
+namespace
+{
+class AuUdpReader : public QThread
+{
+public:
+	explicit AuUdpReader(quint16 port) : m_Port(port), m_Stop(0), m_Bound(0)
+	{
+	}
+
+	void Stop()
+	{
+		m_Stop.storeRelaxed(1);
+	}
+
+	int Bound() const
+	{
+		return m_Bound.loadRelaxed();
+	}
+
+protected:
+	void run() override
+	{
+		QUdpSocket socket;
+		if(!socket.bind(QHostAddress::Any, m_Port))
+		{
+			m_Bound.storeRelaxed(-1);
+			return;
+		}
+		m_Bound.storeRelaxed(1);
+		while(!m_Stop.loadRelaxed())
+			if(socket.waitForReadyRead(200) || socket.hasPendingDatagrams())
+				auSceneServerApp->ReadDatagrams(socket);
+		socket.close();
+	}
+
+private:
+	quint16 m_Port;
+	QAtomicInt m_Stop;
+	QAtomicInt m_Bound;
+};
+
+bool UdpThreadOn()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_UDP_THREAD") > 0;
+	return s_On;
+}
+}
+
+
 #if defined(MEM_TRACE_GLOBAL)
 quint64 s_AllocatedGlobal = 0;
 quint64 s_FreedGlobal = 0;
@@ -82,6 +131,7 @@ AuSceneServerApp::AuSceneServerApp(int& argc, char** argv) : QCoreApplication(ar
 	m_tMailClient = 0;
 	m_tmUp.Set();
 	m_tTrash = 0;
+	m_UdpReader = 0;
 	m_UdpBytesRx = 0;	// count of udp bytes received
 	m_UdpBytesTx = 0;	// count of udp bytes sent
 	m_UdpPacketsRx = 0;	// count of udp packets received
@@ -1088,9 +1138,29 @@ void AuSceneServerApp::StartSceneServer()
 
 		// UDP channel used to communicate with scene clients.
 		// Only the worker listens for udp packets.
-		if(m_UdpSocket.bind(QHostAddress::Any, scenePort))
+		bool udpBound = false;
+		if(UdpThreadOn())
+		{
+			AuUdpReader* reader = new AuUdpReader(scenePort);
+			reader->start();
+			for(int i = 0; i < 200 && !reader->Bound(); i++)
+				QThread::msleep(10);
+			udpBound = reader->Bound() > 0;
+			if(udpBound)
+				m_UdpReader = reader;
+			else
+			{
+				reader->wait();
+				delete reader;
+			}
+		}
+		else if(m_UdpSocket.bind(QHostAddress::Any, scenePort))
 		{
 			connect(&m_UdpSocket, SIGNAL(readyRead()), SLOT(ReadPendingDatagrams()));
+			udpBound = true;
+		}
+		if(udpBound)
+		{
 			logmsg = tr("APP: UDP Socket bound to port %1").arg(scenePort);
 			g_Au.LogConnect(LoginName(), logmsg);
 		}
@@ -1147,6 +1217,13 @@ void AuSceneServerApp::StopSceneServer()
 	// UDP channel used to communicate with scene clients.
 	if(g_Au.IsSceneWorker())
 	{
+		if(m_UdpReader)
+		{
+			static_cast<AuUdpReader*>(m_UdpReader)->Stop();
+			m_UdpReader->wait();
+			delete m_UdpReader;
+			m_UdpReader = 0;
+		}
 		m_UdpSocket.close();
 		QString logmsg = tr("APP: UDP Socket unbound from port %1").arg(g_Au.ScenePort());
 		g_Au.LogConnect(LoginName(), logmsg);
@@ -1211,15 +1288,20 @@ void AuSceneServerApp::StopServerChannel()
 
 void AuSceneServerApp::ReadPendingDatagrams()
 {
+	ReadDatagrams(m_UdpSocket);
+}
+
+void AuSceneServerApp::ReadDatagrams(QUdpSocket& socket)
+{
 	//qDebug("AuSceneServerFrame::ReadPendingDatagrams");
-	while(m_UdpSocket.hasPendingDatagrams())
+	while(socket.hasPendingDatagrams())
 	{
 		// Read the pending datagram.
 		QByteArray datagram;
-		datagram.resize(m_UdpSocket.pendingDatagramSize());
+		datagram.resize(socket.pendingDatagramSize());
 		QHostAddress sender;
 		quint16 senderPort;
-		unsigned int bytesrx = m_UdpSocket.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
+		unsigned int bytesrx = socket.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
 
 		// Peel off the outer envelope to determine which player should receive the packet.
 		unsigned int idPlayer;
@@ -1338,7 +1420,10 @@ void AuSceneServerApp::UpdateStats()
 		if(DbStatus() == DtDb::Loaded)
 		{
 			// We would expect to be listening on the udp socket now.
-			if(m_UdpSocket.state() == QAbstractSocket::BoundState)
+			if(m_UdpReader)
+			{
+			}
+			else if(m_UdpSocket.state() == QAbstractSocket::BoundState)
 			{
 				if(m_UdpSocket.hasPendingDatagrams())
 				{
@@ -2208,6 +2293,8 @@ void AuSceneServerApp::AwaitSave(const AuId& systemId, unsigned int fromServer)
 
 AuIdList AuSceneServerApp::SystemsAwaitingSave()
 {
+	static const int s_WaitSecs = qEnvironmentVariableIntValue("AU_REVOKE_WAIT_SECS");
+	const qint64 waitMSecs = s_WaitSecs > 0 ? (qint64)s_WaitSecs * d_MSecPerSec : 2 * d_MSecPerMin;
 	AuIdList waiting;
 	m_ServerChannel.LockServerList(__FILE__, __LINE__);
 	m_AssignmentsLock.lock();
@@ -2219,8 +2306,10 @@ AuIdList AuSceneServerApp::SystemsAwaitingSave()
 		{
 			it = m_SystemsAwaitingSave.erase(it);
 		}
-		else if((*it).second.m_Since.elapsed() > 2 * d_MSecPerMin)
+		else if((*it).second.m_Since.elapsed() > waitMSecs)
 		{
+			qWarning("ALARM: solar system %d reassigned without a confirmed save by worker %d after %d s.",
+					(*it).first.GetID(), (*it).second.m_FromServer, (int)(waitMSecs / d_MSecPerSec));
 			it = m_SystemsAwaitingSave.erase(it);
 		}
 		else

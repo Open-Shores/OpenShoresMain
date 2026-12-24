@@ -1059,7 +1059,7 @@ qint64 AuEther::TestLock(int timeout) const
 {
 	AuElapsedTimer time;
 	time.start();
-	if(m_HashLock.tryLockForWrite(timeout))	// Lock hash for write.
+	if(AuGlobal::LockProbeRead() ? m_HashLock.tryLockForRead(timeout) : m_HashLock.tryLockForWrite(timeout))
 	{
 		m_HashLock.unlock();		// Let it go as soon as we get it.
 		return time.elapsed();		// Return how long it took to acquire the lock.

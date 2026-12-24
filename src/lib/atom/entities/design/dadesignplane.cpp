@@ -5,6 +5,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dadesignplane.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aubddesign.h"
@@ -1427,7 +1428,7 @@ void DaDesignPlane::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_DesignPlane (id,idp,locX,locY,locZ,rotX,rotY,rotZ,timeCreate,"
 				"timeModified,timeTock,timeDeath, gravity,onBits,owner,render,roomid,roomMode,inc,rad) "
@@ -1474,7 +1475,7 @@ void DaDesignPlane::Update(QSqlDatabase& db) const
 	sq = QString("UPDATE a_DesignPlane SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, rotZ=?, "
 				"timeModified=?, timeTock=?, timeDeath=?, gravity=?, onBits=?, render=?, "
 				"roomid=?, roomMode=?, inc=?, rad=? WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1528,9 +1529,8 @@ DaDesignPlane* DaDesignPlane::LoadSubatoms(AuEther& ether, QSqlDatabase& db, con
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_designplane");
 	while(qa.next())
 	{
 		DaDesignPlane *pnu = new DaDesignPlane;

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dasc.h"
+#include "audbload.h"
 #include <QHash>
 #include <QVarLengthArray>
 #include "aunaming.h"
@@ -5802,7 +5803,7 @@ void DaSc::Insert(QSqlDatabase& db) const
 	AuPoint vRot = pos.Rotation();
 	AuPoint vVec = Vector();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Sc (id,idp,locX,locY,locZ,rotX,rotY,rotZ, timeCreate,timeModified,timeTock,timeDeath, "
 			"name,allegiance,arenaTeam,conditions,damageHistory, "
 			"state,accessPolicy,pilotUpPolicy,shieldPolicy,shieldFuelPolicy,atRest, vecX,vecY,vecZ, "
@@ -6231,7 +6232,7 @@ void DaSc::Update(QSqlDatabase& db) const
 			"idDesign=?, switches=?, designRpt=?, airPressures=?, doorStates=?, ftlDrives=?, landingGear=?, landingSystems=?, "
 			"launchers=?, lifts=?, roomLights=?, transporters=?, turretPos=? "
 			"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -7664,9 +7665,8 @@ DaSc* DaSc::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId,
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_sc");
 	while(qa.next())
 	{
 		DaSc *pnu = new DaSc;
@@ -16463,11 +16463,9 @@ void DaSc::AnimateEffectTextures()
 		// Select damage texture based on overall damage level.
 		quint32 curHits = HitsDamageStructural();
 		quint32 maxHits = DesignHitsStructural();
-		int dmgIdx;
-		if(maxHits)
-			dmgIdx = curHits * 10 / maxHits;
-		else
-			dmgIdx = 0;
+		int dmgIdx = 0;
+		if(maxHits && (quint64)curHits*10 >= (quint64)maxHits*2)
+			dmgIdx = 1 + (int)(((quint64)curHits*10 - (quint64)maxHits*2)*9/((quint64)maxHits*8));
 		//dmgIdx = AuTime::CurrentSecsSinceEpoch() % 10;	//DHH testing
 		if(dmgIdx > 9)
 			dmgIdx = 9;

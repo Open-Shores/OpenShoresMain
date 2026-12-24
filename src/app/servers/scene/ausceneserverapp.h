@@ -1708,6 +1708,9 @@ protected:
 
 	void UnloadUnusedData();
 
+public:
+	void ReadDatagrams(QUdpSocket& socket);
+
 protected slots:
 	void ClientChannelLost();
 	void DbFinishedInit();
@@ -1785,6 +1788,7 @@ private:
 	AuSceneServer	m_TcpServer;	// Connections with scene clients.
 	AuChatChannel	m_ChatServer;	// Connections with scene clients for chat traffic, only on scene worker.
 	AuMgrChannel	m_MgrServer;	// Connections with server managers.
+	QThread*		m_UdpReader;
 	unsigned int	m_UdpBytesRx;	// count of udp bytes received
 	unsigned int	m_UdpBytesTx;	// count of udp bytes sent
 	unsigned int	m_UdpPacketsRx;	// count of udp packets received

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "austory.h"
+#include "audbload.h"
 //
 #include "auatomchat.h"
 #include "aucommpacket.h"
@@ -10076,7 +10077,7 @@ void AuStory::Insert(QSqlDatabase& db) const
 {
 	Q_ASSERT(db.isOpen());
 	Q_ASSERT(m_StoryInstanceId);
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO g_Story (id, block, blockStart, people, vars, script, canxOk) "
 			"VALUES (?,?,?,?,?,?,?);");
 	qa.prepare(sq);
@@ -10121,7 +10122,7 @@ void AuStory::Update(QSqlDatabase& db) const
 	Q_ASSERT(db.isOpen());
 	Q_ASSERT(m_StoryInstanceId);
 	QString sq = QString("UPDATE g_Story SET block=?, blockStart=?, people=?, vars=?, canxOk=? WHERE id=%1").arg(m_StoryInstanceId);
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(m_Block);
 	qa.addBindValue(m_BlockStart.UTC());

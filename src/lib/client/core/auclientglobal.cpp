@@ -350,7 +350,11 @@ AuClientGlobal::AuClientGlobal(const QString& appName, const QString& settingsAp
 	m_MouseInvertY = Settings().readBoolEntry("Settings/MouseInvertY", false);
 	m_InteractPrompts = Settings().readBoolEntry("Settings/InteractPrompts", true);
 	m_KeyHints = Settings().readBoolEntry("Settings/KeyHints", true);
+#if defined(Q_OS_WIN)
 	m_MouseRaw = Settings().readBoolEntry("Settings/MouseRaw", true);
+#else
+	m_MouseRaw = Settings().readBoolEntry("Settings/MouseRawLinux", false);
+#endif
 
 	m_MouseLookSensitivity = Settings().readNumEntry("Settings/MouseLookSensitivity", 256);
 	if(m_MouseLookSensitivity < 1)

@@ -1306,6 +1306,12 @@ void DtSceneServer::ReadPacket(const QByteArray& ba, QTcpSocket& tcpSocket)
 // Used by the client to send an array of bytes to the server.
 void DtSceneServer::SendPacket(const QByteArray& ba, bool flush, bool usemutex)
 {
+	static const int s_BigPacket = qEnvironmentVariableIntValue("AU_LOG_BIG_PACKETS");
+	if(s_BigPacket > 0 && ba.size() >= s_BigPacket)
+		g_Au.Log(QString("BigPacket player %1 unit %2 type %3 %4 bytes %5").arg(m_idPlayer).arg(m_idUnit.GetID())
+				.arg(ba.isEmpty() ? -1 : (int)(quint8)ba.at(0))
+				.arg(ba.isEmpty() ? "" : DtSceneServerPacket::PacketName((DtSceneServerPacket::PACKET)(quint8)ba.at(0)))
+				.arg(ba.size()));
 	// The packet is already formatted. Add it to the transmit data stream.
 	//qDebug("DtSceneServer::SendPacket - tx %d bytes", ba.count());
 	if(usemutex)

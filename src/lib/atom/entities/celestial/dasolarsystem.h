@@ -1205,7 +1205,7 @@ protected:
 
 public:
 	static DaSolarSystem* LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, LOADSUBATOMS loadWhat,
-			const AuId& idToLoad=0);
+			const AuId& idToLoad=0, const QString& sectorIds=QString());
 	virtual void Insert(QSqlDatabase& db) const;	// Insert first time database record.
 	virtual void StoredInDb();
 	virtual void Update(QSqlDatabase& db) const;	// Update existing database record.

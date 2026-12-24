@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dtdb.h"
+#include "audbload.h"
 //
 #include "auatommanager.h"
 #include "aubddesign.h"
@@ -42,6 +43,8 @@
 #include "dauniverse.h"
 #include "davehicle.h"
 #include "daworld.h"
+#include <QSet>
+#include <QElapsedTimer>
 #include <dgdata.h>
 #include <qsettings.h>
 #include <qsqldatabase.h>
@@ -507,6 +510,14 @@ bool DtDb::StoreDatabase()
 		return false;	// Failed to open database?
 	bool committed = true;
 	m_CancelAsked.storeRelaxed(0);
+	m_SaveBroken = false;
+	quint64 saveStmt0 = 0, saveVer0 = 0, saveMis0 = 0;
+	AuDbStmt::Counts(saveStmt0, saveVer0, saveMis0);
+	const quint64 saveTrips0 = AuDbBatch::Trips();
+	quint64 saveCityFull0 = 0, saveCityDelta0 = 0;
+	DaBd::ReportDeltaCounts(saveCityFull0, saveCityDelta0);
+	QElapsedTimer saveTimer;
+	saveTimer.start();
 	m_SaveCanceled = false;
 
 	// Lists of things that need to be signaled after the changes are committed.
@@ -557,6 +568,12 @@ bool DtDb::StoreDatabase()
 		db.rollback();
 		qWarning("Save canceled, batch rolled back and requeued.");
 	}
+	else if(m_SaveBroken)
+	{
+		committed = false;
+		db.rollback();
+		qWarning("DtDb::StoreDatabase COMMIT FAILED. A statement batch failed, rolled back.");
+	}
 	else if(!db.commit())
 	{
 		committed = false;
@@ -564,7 +581,23 @@ bool DtDb::StoreDatabase()
 		qWarning("DtDb::StoreDatabase COMMIT FAILED. '%s'", (const char*)err.text().toLatin1());
 	}
 
+	DaBd::ReportSavesCommitted(committed);
 	db.close();
+	if(AuDbStmt::OneTrip() || AuDbStmt::SharedLast())
+	{
+		quint64 saveStmt = 0, saveVer = 0, saveMis = 0;
+		AuDbStmt::Counts(saveStmt, saveVer, saveMis);
+		if(saveStmt != saveStmt0 || !committed)
+			g_Au.Log(QString("SaveFast onetrip %1 sharedlast %2 committed %3 statements %4 verified %5 mismatched %6 "
+				"seconds %7 batch %8 trips %9").arg(AuDbStmt::OneTrip() ? 1 : 0).arg(AuDbStmt::SharedLast() ? 1 : 0)
+				.arg(committed ? 1 : 0).arg(saveStmt - saveStmt0).arg(saveVer - saveVer0).arg(saveMis - saveMis0)
+				.arg(saveTimer.elapsed() / 1000.0, 0, 'f', 1).arg(AuDbBatch::Size())
+				.arg(AuDbBatch::Trips() - saveTrips0));
+		quint64 cityFull = 0, cityDelta = 0;
+		DaBd::ReportDeltaCounts(cityFull, cityDelta);
+		if(cityFull != saveCityFull0 || cityDelta != saveCityDelta0)
+			g_Au.Log(QString("CityHist full %1 delta %2").arg(cityFull - saveCityFull0).arg(cityDelta - saveCityDelta0));
+	}
 
 	// Notify subordinate servers that a story was added/changed. It doesn't matter which, the server needs to load the current
 	// story record.
@@ -828,6 +861,17 @@ void DtDb::DropUnsavedPublishedDesigns()
 	}
 }
 
+bool DtDb::LoadSliceOver(const QElapsedTimer& timer, int divide)
+{
+	static const int s_SliceSecs = qEnvironmentVariableIntValue("AU_LOAD_SLICE_SECS");
+	if(s_SliceSecs <= 0)
+		return false;
+	m_RevokedSavesLock.lock();
+	const bool revokedWaiting = !m_RevokedSaves.isEmpty();
+	m_RevokedSavesLock.unlock();
+	return revokedWaiting || timer.elapsed() > (qint64)s_SliceSecs * d_MSecPerSec / divide;
+}
+
 void DtDb::LoadScDesigns()
 {
 	g_AuDb.LockScDesignsNeeded();
@@ -864,6 +908,9 @@ void DtDb::LoadScDesigns()
 
 	// Load spacecraft designs by specified architects.
 	QList<quint32> justLoaded;
+	QList<quint32> later;
+	QElapsedTimer sliceTimer;
+	sliceTimer.start();
 	for(QList<AuId>::const_iterator it = archDesignsNeeded.cbegin(); it != archDesignsNeeded.cend(); it++)
 	{
 		// Load all the spaceship design records created by the architect from the database.
@@ -901,9 +948,24 @@ void DtDb::LoadScDesigns()
 			continue;	// The design is already in the global data.
 		}
 
+		if(!designs.empty() && LoadSliceOver(sliceTimer, 2))
+		{
+			later.append(*it);
+			continue;
+		}
+
 		// Load the individual design.
 		designs.Load(*it);
 		CheckDesignLoad(m_FirstMissingSc, *it, designs.find(*it) != designs.end(), true);
+	}
+
+	if(!later.isEmpty())
+	{
+		g_AuDb.LockScDesignsNeeded();
+		for(QList<quint32>::const_iterator it = later.cbegin(); it != later.cend(); it++)
+			if(!g_AuDb.m_DesignsNeededSc.contains(*it))
+				g_AuDb.m_DesignsNeededSc.append(*it);
+		g_AuDb.UnlockScDesignsNeeded();
 	}
 
 	db.close();
@@ -1042,6 +1104,9 @@ void DtDb::LoadBdDesigns()
 
 	// Load spacecraft designs by specified architects.
 	QList<quint32> justLoaded;
+	QList<quint32> later;
+	QElapsedTimer sliceTimer;
+	sliceTimer.start();
 	for(QList<AuId>::const_iterator it = archDesignsNeeded.cbegin(); it != archDesignsNeeded.cend(); it++)
 	{
 		// Load all the spaceship design records created by the architect from the database.
@@ -1079,9 +1144,24 @@ void DtDb::LoadBdDesigns()
 			continue;	// The design is already in the global data.
 		}
 
+		if(!designs.empty() && LoadSliceOver(sliceTimer, 2))
+		{
+			later.append(*it);
+			continue;
+		}
+
 		// Load the individual design.
 		designs.Load(*it);
 		CheckDesignLoad(m_FirstMissingBd, *it, designs.find(*it) != designs.end(), false);
+	}
+
+	if(!later.isEmpty())
+	{
+		g_AuDb.LockBdDesignsNeeded();
+		for(QList<quint32>::const_iterator it = later.cbegin(); it != later.cend(); it++)
+			if(!g_AuDb.m_DesignsNeededBd.contains(*it))
+				g_AuDb.m_DesignsNeededBd.append(*it);
+		g_AuDb.UnlockBdDesignsNeeded();
 	}
 
 	db.close();
@@ -2047,6 +2127,7 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 	// Insert each added atom into the database.
 	if(g_Au.m_LogMessages & LOG_Database)
 		g_Au.Log(QString("INSERT %1 atoms").arg(addedAtomIds.count()));
+	AuDbBatch batch(db);
 	sectorsAdded.clear();	// List of nu sectors that get stored.
 	for(AuIdList::const_iterator it = addedAtomIds.cbegin(); it != addedAtomIds.cend(); it++)
 	{
@@ -2058,6 +2139,7 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		DaAtom* atom = pUniverse->FindLiveIdRecursive(*it);
 		if(!atom)
 			continue;
+		batch.Next(atom);
 		atom->Insert(db);	// Insert the added atom record into the database.
 		atom->StoredInDb();
 
@@ -2101,6 +2183,7 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 
 	if(g_Au.m_LogMessages & LOG_Database)
 		g_Au.Log(QString("UPDATE %1 atoms").arg(sortedIds.count()));
+	QList<DaAtom*> sharedLast;
 	for(QMap<AuId,AuId>::const_iterator it = sortedIds.cbegin(); it != sortedIds.cend(); it++)
 	{
 		if(m_SaveCanceled || m_CancelAsked.loadRelaxed())
@@ -2111,6 +2194,14 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		DaAtom* atom = pUniverse->FindLiveIdRecursive(*it);
 		if(!atom)
 			continue;
+		bool sharedRow = dynamic_cast<DaSolarSystem*>(atom) || dynamic_cast<DaSector*>(atom);
+		sharedRow = sharedRow || dynamic_cast<DaGalaxy*>(atom) || dynamic_cast<DaUniverse*>(atom);
+		if(AuDbStmt::SharedLast() && sharedRow)
+		{
+			sharedLast.append(atom);
+			continue;
+		}
+		batch.Next(atom);
 		atom->Update(db);	// Update the changed atom record in the database.
 		atom->StoredInDb();
 #if !defined(QT_NO_DEBUG)
@@ -2158,6 +2249,19 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 			chgother++;
 #endif
 	}
+	for(QList<DaAtom*>::const_iterator it = sharedLast.cbegin(); it != sharedLast.cend(); it++)
+	{
+		if(m_SaveCanceled || m_CancelAsked.loadRelaxed())
+		{
+			m_SaveCanceled = true;
+			break;
+		}
+		batch.Next(*it);
+		(*it)->Update(db);
+		(*it)->StoredInDb();
+	}
+	if(!m_SaveCanceled)
+		m_SaveBroken = !batch.Finish();
 
 	if(m_SaveCanceled)
 	{
@@ -2750,6 +2854,51 @@ void DtDb::StoreStories(QSqlDatabase& db, QList<quint32>& storiesChanged, QList<
 }
 
 // Load atoms that have been assigned to this server by its boss.
+static int SectorsPerTrip()
+{
+	static const int s_Count = qEnvironmentVariableIntValue("AU_LOAD_STARFIELD");
+	return s_Count;
+}
+
+int DtDb::LoadSectorsTogether(QSqlDatabase& db, GALAXY galaxyIdx, const QStringList& idsOrLocs, bool areIds)
+{
+	int added = 0;
+	for(int from = 0; from < idsOrLocs.size() && Alive(); from += SectorsPerTrip())
+	{
+		AuEther& ether = g_Au.LockEtheriumDelete();
+		DaUniverse* universe = ether.FindUniverse();
+		DaGalaxy* galaxy = universe ? universe->FindGalaxy(galaxyIdx) : 0;
+		const AuId galaxyId(galaxy ? galaxy->Id() : AuId(0));
+		g_Au.UnlockEtheriumDelete();
+		if(galaxyId.IsNull())
+			break;
+
+		AuEther loadEther(__FILE__, __LINE__);
+		const QStringList ids = DaSector::LoadTogether(loadEther, db, galaxyId, (LOADSUBATOMS)(LOAD_Systems|LOAD_StarField),
+				idsOrLocs.mid(from, SectorsPerTrip()), areIds);
+		for(QStringList::const_iterator it = ids.cbegin(); it != ids.cend(); it++)
+		{
+			DaSector* sector = dynamic_cast<DaSector*>(loadEther.FindNormalAtom(AuId((*it).toUInt())));
+			if(!sector)
+				continue;
+			g_Au.LockEtheriumDelete();
+			universe = ether.FindUniverse();
+			galaxy = universe ? universe->FindGalaxy(galaxyIdx) : 0;
+			if(galaxy && !ether.FindNormalAtom(sector->Id()))
+			{
+				DaAtomList satoms;
+				loadEther.RemoveAtom(sector->Id(), satoms);
+				ether.AddAtoms(satoms);
+				galaxy->AddSectorLoc(sector->Id(), sector->Location());
+				satoms.TickTock();
+				added++;
+			}
+			g_Au.UnlockEtheriumDelete();
+		}
+	}
+	return added;
+}
+
 void DtDb::LoadAssignedAtoms()
 {
 	if(g_Au.IsSceneMaster())
@@ -3416,6 +3565,27 @@ void DtDb::LoadAssignedAtoms()
 			// Load minimum contents of assigned sectors and starfield first.
 			// This is reasonably quick; then we can release the root mutex.
 			loaded.clear();		// We will update this entire list.
+			QElapsedTimer sectorTimer;
+			sectorTimer.start();
+			int sectorsTogether = 0;
+			if(SectorsPerTrip() > 1)
+			{
+				QStringList missing[GALAXY_Count];
+				QSet<quint32> seen;
+				AuEther& ether = g_Au.LockEtheriumDelete();
+				for(QMap<AuId, AuMySystem>::const_iterator it = idSystems.cbegin(); it != idSystems.cend(); it++)
+				{
+					const quint32 sectorId = (*it).m_Sector.GetID();
+					if(seen.contains(sectorId))
+						continue;
+					seen.insert(sectorId);
+					if((*it).Galaxy() < GALAXY_Count && !ether.FindNormalAtom((*it).m_Sector))
+						missing[(*it).Galaxy()].append(QString::number(sectorId));
+				}
+				g_Au.UnlockEtheriumDelete();
+				for(int galaxyIdx = 0; galaxyIdx < GALAXY_Count; galaxyIdx++)
+					sectorsTogether += LoadSectorsTogether(db, (GALAXY)galaxyIdx, missing[galaxyIdx], true);
+			}
 			for(QMap<AuId, AuMySystem>::const_iterator it = idSystems.cbegin(); it != idSystems.cend() && Alive(); it++)
 			{
 				// First insure we have the sector loaded locally.
@@ -3505,6 +3675,18 @@ void DtDb::LoadAssignedAtoms()
 
 				// Now we have the minimum list of star field sectors to load. Entries may overlap sectors we already have loaded.
 				//qDebug("DtDb::LoadAssignedAtoms - Star Field, %d star field sectors", starfieldsectors.count());
+				if(SectorsPerTrip() > 1)
+				{
+					QStringList missing;
+					AuEther& ether = g_Au.LockEtheriumDelete();
+					DaUniverse* universe = ether.FindUniverse();
+					DaGalaxy* galaxy = universe ? universe->FindGalaxy((GALAXY)galaxyIdx) : 0;
+					for(AuPointArray::const_iterator it = starfieldsectors.cbegin(); galaxy && it != starfieldsectors.cend(); it++)
+						if(!galaxy->FindSectorAt(*it))
+							missing.append(DaSector::LocKey(*it));
+					g_Au.UnlockEtheriumDelete();
+					sectorsTogether += LoadSectorsTogether(db, (GALAXY)galaxyIdx, missing, false);
+				}
 				for(AuPointArray::const_iterator it = starfieldsectors.cbegin(); it != starfieldsectors.cend() && Alive(); it++)
 				{
 					AuEther& ether = g_Au.LockEtheriumDelete();
@@ -3560,18 +3742,47 @@ void DtDb::LoadAssignedAtoms()
 			}
 			if(g_Au.m_LogMessages & LOG_Database)
 				qDebug("DtDb::LoadAssignedAtoms - Star Field sectors loaded %d", sectorsStarField.count());
+			if(sectorsTogether || sectorTimer.elapsed() > 10000)
+				g_Au.Log(QString("StarField per trip %1 sectors %2 starfield %3 seconds %4").arg(SectorsPerTrip())
+					.arg(sectorsTogether).arg(sectorsStarField.count()).arg(sectorTimer.elapsed() / 1000.0, 0, 'f', 1));
 
 			// Now load assigned solar systems.
 			// We have already loaded all the sectors that we need with their minimum contents.
+			quint64 fastRun0 = 0, fastSkip0 = 0, fastTree0 = 0, fastFail0 = 0;
+			AuDbLoad::Counts(fastRun0, fastSkip0, fastTree0, fastFail0);
+			QElapsedTimer fastTimer;
+			fastTimer.start();
+			int fastSystems = 0;
 			for(QMap<AuId, AuMySystem>::const_iterator it = idSystems.cbegin(); it != idSystems.cend() && Alive(); it++)
 			{
 				// Skip solar systems that are already loaded fully, not just for the star field.
 				if(loaded.contains(it.key()))
 					continue;
+				if(fastSystems && LoadSliceOver(fastTimer, 1))
+					break;
 
 				// Load the solar system from the database without the root mutex locked.
 				// Each solar system can take a long time to load.
+				bool fastTree = false;
+				if(AuDbLoad::TreeOn() && AuDbLoad::GroupSize() > 1)
+				{
+					if(!AuDbLoad::InGroup(it.key()))
+					{
+						QList<AuId> group;
+						for(QMap<AuId, AuMySystem>::const_iterator gi = it; gi != idSystems.cend() &&
+								group.size() < AuDbLoad::GroupSize(); gi++)
+							if(!loaded.contains(gi.key()))
+								group.append(gi.key());
+						AuDbLoad::FetchGroup(db, group);
+					}
+					fastTree = AuDbLoad::InGroup(it.key());
+				}
+				else
+					fastTree = AuDbLoad::TreeOn() && AuDbLoad::Fetch(db, it.key());
 				DaSolarSystem* system = DaSolarSystem::LoadSubatoms(tempEther, db, (*it).m_Sector, LOAD_All, it.key());
+				if(fastTree && AuDbLoad::GroupSize() <= 1)
+					AuDbLoad::Clear();
+				fastSystems++;
 				if(system)
 				{
 					if(!system->IsFinal())
@@ -3593,6 +3804,17 @@ void DtDb::LoadAssignedAtoms()
 				}
 			}
 
+			if(AuDbLoad::GroupSize() > 1)
+				AuDbLoad::Clear();
+			if(fastSystems && (AuDbLoad::OneTrip() || AuDbLoad::TreeOn()))
+			{
+				quint64 fastRun = 0, fastSkip = 0, fastTrees = 0, fastFail = 0;
+				AuDbLoad::Counts(fastRun, fastSkip, fastTrees, fastFail);
+				g_Au.Log(QString("LoadFast onetrip %1 tree %2 systems %3 queries %4 skipped %5 trees %6 failed %7 seconds %8")
+					.arg(AuDbLoad::OneTrip() ? 1 : 0).arg(AuDbLoad::TreeOn() ? 1 : 0).arg(fastSystems)
+					.arg(fastRun - fastRun0).arg(fastSkip - fastSkip0).arg(fastTrees - fastTree0).arg(fastFail - fastFail0)
+					.arg(fastTimer.elapsed() / 1000.0, 0, 'f', 1));
+			}
 			if(g_Au.m_LogMessages & LOG_Database)
 				qDebug("DtDb::LoadAssignedAtoms - assigned systems loaded %d", loaded.count());
 			m_LoadedLock.lock();
@@ -5057,6 +5279,7 @@ void DtDb::SystemAssignmentRevoked(AuId systemId)
 	m_RevokedSavesLock.lock();
 	m_RevokedSaves.insert(systemId, 0);
 	m_RevokedSavesLock.unlock();
+	g_AuDb.PostCriticalUpdates();
 	// Clear loaded systems list to force reeval of loaded systems.
 	m_LoadedLock.lock();
 	m_Loaded.clear();

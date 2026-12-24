@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dadesigner.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aubddesign.h"
@@ -1344,7 +1345,7 @@ void DaDesigner::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Designer (id,idp,locX,locY,locZ,rotX,rotY,rotZ,timeCreate, "
 				"timeModified,timeTock,timeDeath, archid,ownerid,design, "
 				"studioid,modified,archname,designMode,viewOnly) VALUES ("
@@ -1422,7 +1423,7 @@ void DaDesigner::Update(QSqlDatabase& db) const
 				"timeModified=?, timeTock=?, timeDeath=?, archid=?, ownerid=?, "
 				"design=COALESCE(?,design), modified=?, archname=?, designMode=?, viewOnly=? "
 				"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1504,9 +1505,8 @@ DaDesigner* DaDesigner::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuI
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_designer");
 	while(qa.next())
 	{
 		DaDesigner *pnu = new DaDesigner;

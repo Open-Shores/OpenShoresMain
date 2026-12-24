@@ -1200,7 +1200,11 @@ public:
 	inline void SetMouseRaw(bool raw)
 	{
 		m_MouseRaw = raw;
+#if defined(Q_OS_WIN)
 		Settings().writeEntry("Settings/MouseRaw", m_MouseRaw);
+#else
+		Settings().writeEntry("Settings/MouseRawLinux", m_MouseRaw);
+#endif
 	}
 
 	inline void SetMouseLookSensitivity(int mls)

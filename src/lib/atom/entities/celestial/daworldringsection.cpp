@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daworldringsection.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucityreport.h"
@@ -7165,7 +7166,7 @@ void DaWorldRingSection::Insert(QSqlDatabase& db) const
 	if(system)
 		systemId = system->Id();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 
 	// Assemble an INSERT query based on the variable presense of vegetation, flora, and fauna data.
 	// Start with the static pieces of the INSERT query.
@@ -7335,7 +7336,7 @@ void DaWorldRingSection::Update(QSqlDatabase& db) const
 		sq += ", flora=?";
 	sq += QString(" WHERE id=%1;").arg(Id().GetID());
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -7458,9 +7459,8 @@ DaWorldRingSection* DaWorldRingSection::LoadSubatoms(AuEther& ether, QSqlDatabas
 		sq += QString("id=%1;").arg(idToLoad.GetID());
 	else
 		sq += QString("idp=%1;").arg(parentId.GetID());
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_worldringsection");
 	while(qa.next())
 	{
 		DaWorldRingSection *pnu = new DaWorldRingSection;

@@ -6,6 +6,14 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daatom.h"
+#include "audbload.h"
+#include <QSqlRecord>
+#include <QRegularExpression>
+#include <QSqlDriver>
+#include <QSqlField>
+#include <QSet>
+#include <QSqlDatabase>
+#include <atomic>
 //
 #include "auatomrenderinfo.h"
 #include "aubox.h"
@@ -12003,3 +12011,720 @@ void DaAtom::SetAtRest()
 	SetVector(AuPoint(0,0));
 }
 
+
+namespace
+{
+struct AuDbLoadTree
+{
+	QSet<quint32> nodes;
+	QSet<quint64> pairs;
+	QHash<QString, quint16> tables;
+	QSet<quint32> roots;
+	QSqlDatabase* db = 0;
+	QHash<QString, QHash<quint32, QVector<QVector<QVariant>>>> cache;
+	QHash<QString, int> columns;
+	QSet<QString> failed;
+};
+
+thread_local AuDbLoadTree* t_DbLoadTree = 0;
+QMutex s_DbLoadMutex;
+bool s_DbLoadAncestorsRead = false;
+QHash<QString, QStringList> s_DbLoadAncestors;
+std::atomic<quint64> s_DbLoadExecuted(0);
+std::atomic<quint64> s_DbLoadSkipped(0);
+std::atomic<quint64> s_DbLoadTrees(0);
+std::atomic<quint64> s_DbLoadFailed(0);
+std::atomic<quint64> s_DbGroupQueries(0);
+std::atomic<quint64> s_DbGroupServed(0);
+std::atomic<quint64> s_DbGroupMismatched(0);
+const QRegularExpression s_DbGroupIdp("\\bidp\\s*=\\s*(\\d+)");
+const QRegularExpression s_DbGroupId("(?<![\\w.])id\\s*=\\s*(\\d+)");
+const QRegularExpression s_DbGroupFrom("\\sFROM\\s", QRegularExpression::CaseInsensitiveOption);
+
+bool DbGroupVerify()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_LOAD_GROUP_VERIFY") > 0;
+	return s_On;
+}
+
+QVector<QVector<QVariant>> DbGroupRows(QSqlQuery& q, int columns)
+{
+	QVector<QVector<QVariant>> rows;
+	while(q.next())
+	{
+		QVector<QVariant> row(columns);
+		for(int i = 0; i < columns; i++)
+			row[i] = q.value(i);
+		rows.append(row);
+	}
+	return rows;
+}
+
+QString DbLoadTableName(const QString& name)
+{
+	QString table = name.toLower();
+	int dot = table.lastIndexOf('.');
+	if(dot >= 0)
+		table = table.mid(dot + 1);
+	table.remove('"');
+	return table;
+}
+
+QHash<QString, QStringList> DbLoadAncestors(QSqlDatabase& db)
+{
+	QMutexLocker lock(&s_DbLoadMutex);
+	if(s_DbLoadAncestorsRead)
+		return s_DbLoadAncestors;
+	QSqlQuery q(QString(), db);
+	if(!q.exec("SELECT c.relname, p.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+			"JOIN pg_class p ON p.oid = i.inhparent;"))
+		return QHash<QString, QStringList>();
+	QHash<QString, QString> parentOf;
+	while(q.next())
+		parentOf.insert(DbLoadTableName(q.value(0).toString()), DbLoadTableName(q.value(1).toString()));
+	QHash<QString, QStringList> ancestors;
+	for(QHash<QString, QString>::const_iterator it = parentOf.cbegin(); it != parentOf.cend(); it++)
+	{
+		QStringList chain;
+		QString table = it.key();
+		while(!table.isEmpty() && !chain.contains(table) && chain.size() < 32)
+		{
+			chain.append(table);
+			table = parentOf.value(table);
+		}
+		ancestors.insert(it.key(), chain);
+	}
+	if(ancestors.isEmpty())
+		return ancestors;
+	s_DbLoadAncestors = ancestors;
+	s_DbLoadAncestorsRead = true;
+	return s_DbLoadAncestors;
+}
+}
+
+bool AuDbLoad::OneTrip()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_LOAD_ONETRIP") > 0;
+	return s_On;
+}
+
+bool AuDbLoad::TreeOn()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_LOAD_TREE") > 0;
+	return s_On;
+}
+
+bool AuDbLoad::Exec(QSqlQuery& query, const QString& sq, const AuId& skipParent, const char* table)
+{
+	if(table && !skipParent.IsNull() && Skip(skipParent, table))
+	{
+		s_DbLoadSkipped++;
+		return true;
+	}
+	s_DbLoadExecuted++;
+	if(OneTrip())
+		return query.exec(sq);
+	query.prepare(sq);
+	return query.exec();
+}
+
+AuDbQuery::AuDbQuery(QSqlDatabase& db) : m_Query(QString(), db), m_Row(-1), m_Columns(0), m_Cached(false)
+{
+}
+
+bool AuDbQuery::next()
+{
+	if(!m_Cached)
+		return m_Query.next();
+	return ++m_Row < m_Rows.size();
+}
+
+QVariant AuDbQuery::value(int index) const
+{
+	if(!m_Cached)
+		return m_Query.value(index);
+	if(m_Row < 0 || m_Row >= m_Rows.size() || index < 0 || index >= m_Rows.at(m_Row).size())
+		return QVariant();
+	return m_Rows.at(m_Row).at(index);
+}
+
+QSqlError AuDbQuery::lastError() const
+{
+	return m_Cached ? QSqlError() : m_Query.lastError();
+}
+
+int AuDbQuery::columns() const
+{
+	return m_Cached ? m_Columns : m_Query.record().count();
+}
+
+int AuDbLoad::GroupSize()
+{
+	static const int s_Size = qEnvironmentVariableIntValue("AU_LOAD_GROUP");
+	return s_Size;
+}
+
+bool AuDbLoad::InGroup(const AuId& root)
+{
+	const AuDbLoadTree* tree = t_DbLoadTree;
+	return tree && tree->db && tree->roots.contains(root.GetID());
+}
+
+void AuDbLoad::GroupCounts(quint64& queries, quint64& served, quint64& mismatched)
+{
+	queries = s_DbGroupQueries;
+	served = s_DbGroupServed;
+	mismatched = s_DbGroupMismatched;
+}
+
+bool AuDbLoad::Exec(AuDbQuery& query, const QString& sq, const AuId& skipParent, const char* table)
+{
+	query.m_Cached = false;
+	query.m_Rows.clear();
+	query.m_Row = -1;
+	if(table && !skipParent.IsNull() && Skip(skipParent, table))
+	{
+		s_DbLoadSkipped++;
+		query.m_Cached = true;
+		return true;
+	}
+	AuDbLoadTree* tree = t_DbLoadTree;
+	if(tree && tree->db && table)
+	{
+		const bool byParent = !skipParent.IsNull() && tree->nodes.contains(skipParent.GetID());
+		const QRegularExpressionMatch match = (byParent ? s_DbGroupIdp : s_DbGroupId).match(sq);
+		const quint32 key = byParent ? skipParent.GetID() : (match.hasMatch() ? match.captured(1).toUInt() : 0);
+		const QRegularExpressionMatch from = s_DbGroupFrom.match(sq);
+		const QRegularExpression& pattern = byParent ? s_DbGroupIdp : s_DbGroupId;
+		const bool single = match.hasMatch() && !pattern.match(sq, match.capturedEnd()).hasMatch();
+		if(single && match.captured(1).toUInt() == key && (byParent || tree->roots.contains(key)) && from.hasMatch() &&
+				sq.trimmed().startsWith("SELECT", Qt::CaseInsensitive))
+		{
+			QString shape = sq;
+			shape.replace(match.capturedStart(1), match.capturedLength(1), "#");
+			shape.prepend(byParent ? "P " : "R ");
+			if(!tree->cache.contains(shape) && !tree->failed.contains(shape))
+			{
+				QStringList keys;
+				if(byParent)
+				{
+					const quint16 index = tree->tables.value(QString::fromLatin1(table), 0);
+					for(QSet<quint64>::const_iterator pi = tree->pairs.cbegin(); pi != tree->pairs.cend(); pi++)
+						if((quint16)(*pi & 0xFFFF) == index)
+							keys.append(QString::number(*pi >> 16));
+				}
+				else
+					for(QSet<quint32>::const_iterator ri = tree->roots.cbegin(); ri != tree->roots.cend(); ri++)
+						keys.append(QString::number(*ri));
+				const QString column = byParent ? "idp" : "id";
+				QString grouped = sq.trimmed();
+				while(grouped.endsWith(';'))
+					grouped.chop(1);
+				const QString any = column + " = ANY('{" + keys.join(',') + "}'::bigint[])";
+				grouped.replace(match.capturedStart(), match.capturedLength(), any);
+				grouped.insert(from.capturedStart(), ", " + column + " AS au_group_key");
+				grouped += " ORDER BY au_group_key, tableoid, ctid;";
+				QSqlQuery q(QString(), *tree->db);
+				s_DbGroupQueries++;
+				if(q.exec(grouped))
+				{
+					const int columns = q.record().count() - 1;
+					QHash<quint32, QVector<QVector<QVariant>>>& rows = tree->cache[shape];
+					while(q.next())
+					{
+						QVector<QVariant> row(columns);
+						for(int i = 0; i < columns; i++)
+							row[i] = q.value(i);
+						rows[q.value(columns).toUInt()].append(row);
+					}
+					tree->columns.insert(shape, columns);
+				}
+				else
+				{
+					tree->failed.insert(shape);
+					qWarning("AuDbLoad group query FAILED '%s' err '%s'.", (const char*)grouped.left(300).toLatin1(),
+							(const char*)q.lastError().text().toLatin1());
+				}
+			}
+			QHash<QString, QHash<quint32, QVector<QVector<QVariant>>>>::iterator ci = tree->cache.find(shape);
+			if(ci != tree->cache.end())
+			{
+				query.m_Rows = (*ci).take(key);
+				query.m_Columns = tree->columns.value(shape);
+				query.m_Cached = true;
+				s_DbGroupServed++;
+				if(DbGroupVerify())
+				{
+					QSqlQuery q(QString(), *tree->db);
+					const bool ok = q.exec(sq);
+					const QVector<QVector<QVariant>> live = ok ? DbGroupRows(q, query.m_Columns) : QVector<QVector<QVariant>>();
+					if(!ok || live != query.m_Rows)
+					{
+						s_DbGroupMismatched++;
+						qWarning() << "AuDbLoad group MISMATCH" << table << key << "rows" << live.size()
+							<< query.m_Rows.size() << sq.left(160);
+					}
+				}
+				return true;
+			}
+		}
+	}
+	s_DbLoadExecuted++;
+	if(OneTrip())
+		return query.m_Query.exec(sq);
+	query.m_Query.prepare(sq);
+	return query.m_Query.exec();
+}
+
+bool AuDbLoad::FetchGroup(QSqlDatabase& db, const QList<AuId>& roots)
+{
+	Clear();
+	QHash<QString, QStringList> ancestors = DbLoadAncestors(db);
+	if(ancestors.isEmpty() || roots.isEmpty())
+	{
+		s_DbLoadFailed++;
+		return false;
+	}
+	QStringList ids;
+	for(int i = 0; i < roots.size(); i++)
+		ids.append(QString::number(roots.at(i).GetID()));
+	QString sq = QString("WITH RECURSIVE t(id) AS (SELECT unnest('{%1}'::bigint[]) UNION SELECT a.id FROM a_Atom a JOIN t "
+			"ON a.idp = t.id) SELECT a.id, a.idp, a.tableoid::regclass::text FROM a_Atom a "
+			"WHERE a.idp = ANY (ARRAY(SELECT id FROM t));")
+			.arg(ids.join(','));
+	QSqlQuery q(QString(), db);
+	if(!q.exec(sq))
+	{
+		s_DbLoadFailed++;
+		return false;
+	}
+	AuDbLoadTree* tree = new AuDbLoadTree;
+	for(int i = 0; i < roots.size(); i++)
+	{
+		tree->nodes.insert(roots.at(i).GetID());
+		tree->roots.insert(roots.at(i).GetID());
+	}
+	while(q.next())
+	{
+		quint32 id = q.value(0).toUInt();
+		quint32 idp = q.value(1).toUInt();
+		QString table = DbLoadTableName(q.value(2).toString());
+		tree->nodes.insert(id);
+		QStringList chain = ancestors.value(table, QStringList() << table);
+		for(QStringList::const_iterator ci = chain.cbegin(); ci != chain.cend(); ci++)
+		{
+			quint16 index = tree->tables.value(*ci, 0);
+			if(!index)
+			{
+				index = (quint16)(tree->tables.size() + 1);
+				tree->tables.insert(*ci, index);
+			}
+			tree->pairs.insert(((quint64)idp << 16) | index);
+		}
+	}
+	tree->db = &db;
+	t_DbLoadTree = tree;
+	s_DbLoadTrees++;
+	return true;
+}
+
+bool AuDbLoad::Fetch(QSqlDatabase& db, const AuId& rootId)
+{
+	Clear();
+	QHash<QString, QStringList> ancestors = DbLoadAncestors(db);
+	if(ancestors.isEmpty() || rootId.IsNull())
+	{
+		s_DbLoadFailed++;
+		return false;
+	}
+	QString sq = QString("WITH RECURSIVE t(id) AS (SELECT %1::bigint UNION SELECT a.id FROM a_Atom a JOIN t ON a.idp = t.id) "
+			"SELECT a.id, a.idp, a.tableoid::regclass::text FROM a_Atom a WHERE a.idp = ANY (ARRAY(SELECT id FROM t));")
+			.arg(rootId.GetID());
+	QSqlQuery q(QString(), db);
+	if(!q.exec(sq))
+	{
+		s_DbLoadFailed++;
+		return false;
+	}
+	AuDbLoadTree* tree = new AuDbLoadTree;
+	tree->nodes.insert(rootId.GetID());
+	while(q.next())
+	{
+		quint32 id = q.value(0).toUInt();
+		quint32 idp = q.value(1).toUInt();
+		QString table = DbLoadTableName(q.value(2).toString());
+		tree->nodes.insert(id);
+		QStringList chain = ancestors.value(table, QStringList() << table);
+		for(QStringList::const_iterator ci = chain.cbegin(); ci != chain.cend(); ci++)
+		{
+			quint16 index = tree->tables.value(*ci, 0);
+			if(!index)
+			{
+				index = (quint16)(tree->tables.size() + 1);
+				tree->tables.insert(*ci, index);
+			}
+			tree->pairs.insert(((quint64)idp << 16) | index);
+		}
+	}
+	t_DbLoadTree = tree;
+	s_DbLoadTrees++;
+	return true;
+}
+
+void AuDbLoad::Clear()
+{
+	delete t_DbLoadTree;
+	t_DbLoadTree = 0;
+}
+
+bool AuDbLoad::Skip(const AuId& parentId, const char* table)
+{
+	const AuDbLoadTree* tree = t_DbLoadTree;
+	if(!tree || !tree->nodes.contains(parentId.GetID()))
+		return false;
+	quint16 index = tree->tables.value(QString::fromLatin1(table), 0);
+	if(!index)
+		return true;
+	return !tree->pairs.contains(((quint64)parentId.GetID() << 16) | index);
+}
+
+void AuDbLoad::Counts(quint64& executed, quint64& skipped, quint64& trees, quint64& failed)
+{
+	executed = s_DbLoadExecuted;
+	skipped = s_DbLoadSkipped;
+	trees = s_DbLoadTrees;
+	failed = s_DbLoadFailed;
+}
+
+
+namespace
+{
+std::atomic<int> s_DbStmtOneTripMode(-1);
+std::atomic<int> s_DbStmtVerifyMode(-1);
+std::atomic<quint64> s_DbStmtCount(0);
+std::atomic<quint64> s_DbStmtVerified(0);
+std::atomic<quint64> s_DbStmtMismatched(0);
+std::atomic<int> s_DbBatchSize(-1);
+std::atomic<quint64> s_DbBatchTrips(0);
+thread_local AuDbBatch* s_DbBatchCurrent = 0;
+const qint64 s_DbBatchMaxChars = 1000000;
+}
+
+AuDbBatch::AuDbBatch(QSqlDatabase& db) : m_Db(db), m_Atom(0), m_Outer(s_DbBatchCurrent), m_Chars(0), m_Failed(false)
+{
+	s_DbBatchCurrent = Size() > 1 && AuDbStmt::OneTrip() && !AuDbStmt::Verify() ? this : 0;
+}
+
+AuDbBatch::~AuDbBatch()
+{
+	s_DbBatchCurrent = m_Outer;
+}
+
+AuDbBatch* AuDbBatch::Current()
+{
+	return s_DbBatchCurrent;
+}
+
+int AuDbBatch::Size()
+{
+	static const int s_Size = qEnvironmentVariableIntValue("AU_SAVE_BATCH");
+	int size = s_DbBatchSize.load();
+	return size < 0 ? s_Size : size;
+}
+
+void AuDbBatch::SetSize(int size)
+{
+	s_DbBatchSize.store(size);
+}
+
+quint64 AuDbBatch::Trips()
+{
+	return s_DbBatchTrips;
+}
+
+void AuDbBatch::Next(const DaAtom* atom)
+{
+	if(m_Entries.size() >= Size() || m_Chars >= s_DbBatchMaxChars)
+		Flush();
+	m_Atom = atom;
+}
+
+int AuDbBatch::Add(const QString& sql)
+{
+	Entry entry = { sql, m_Atom, false };
+	m_Entries.append(entry);
+	m_Chars += sql.size();
+	return m_Entries.size() - 1;
+}
+
+void AuDbBatch::InsertIfMissing(int index)
+{
+	if(index >= 0 && index < m_Entries.size())
+		m_Entries[index].m_InsertIfMissing = m_Entries.at(index).m_Atom != 0;
+}
+
+bool AuDbBatch::Finish()
+{
+	const bool ok = Flush();
+	if(s_DbBatchCurrent == this)
+		s_DbBatchCurrent = 0;
+	return ok;
+}
+
+bool AuDbBatch::Flush()
+{
+	const DaAtom* atom = m_Atom;
+	while(!m_Entries.isEmpty())
+	{
+		QVector<Entry> entries;
+		entries.swap(m_Entries);
+		m_Chars = 0;
+		if(m_Failed)
+			continue;
+		QVector<const DaAtom*> missing;
+		if(!Send(entries, missing))
+		{
+			m_Failed = true;
+			continue;
+		}
+		for(int i = 0; i < missing.size(); i++)
+		{
+			m_Atom = missing.at(i);
+			m_Atom->Insert(m_Db);
+		}
+	}
+	m_Atom = atom;
+	return !m_Failed;
+}
+
+bool AuDbBatch::Send(const QVector<Entry>& entries, QVector<const DaAtom*>& missing)
+{
+	QString sql;
+	int chars = 0;
+	for(int i = 0; i < entries.size(); i++)
+		chars += entries.at(i).m_Sql.size() + 2;
+	sql.reserve(chars);
+	for(int i = 0; i < entries.size(); i++)
+	{
+		sql += entries.at(i).m_Sql;
+		sql += entries.at(i).m_Sql.endsWith(QLatin1Char(';')) ? "\n" : ";\n";
+	}
+	s_DbBatchTrips++;
+	QSqlQuery query(QString(), m_Db);
+	int done = 0;
+	bool ok = query.exec(sql);
+	while(ok && done < entries.size())
+	{
+		if(entries.at(done).m_InsertIfMissing && query.numRowsAffected() == 0)
+			missing.append(entries.at(done).m_Atom);
+		if(++done < entries.size())
+			ok = query.nextResult();
+	}
+	if(done == entries.size() && !query.nextResult() && query.lastError().type() == QSqlError::NoError)
+		return true;
+	const Entry& entry = entries.at(qMin(done, entries.size() - 1));
+	qWarning("AuDbBatch::Send statement %d of %d atom %d FAILED '%s' err '%s'.", done + 1, entries.size(),
+			entry.m_Atom ? entry.m_Atom->Id().GetID() : 0, (const char*)entry.m_Sql.left(400).toLatin1(),
+			(const char*)query.lastError().text().toLatin1());
+	return false;
+}
+
+AuDbStmt::AuDbStmt(QSqlDatabase& db) : m_Db(db), m_Query(QString(), db), m_Local(false), m_Direct(false), m_Queued(-1)
+{
+}
+
+bool AuDbStmt::OneTrip()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_SAVE_ONETRIP") > 0;
+	int mode = s_DbStmtOneTripMode.load();
+	return mode < 0 ? s_On : mode > 0;
+}
+
+bool AuDbStmt::SharedLast()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_SAVE_SHARED_LAST") > 0;
+	return s_On;
+}
+
+bool AuDbStmt::Verify()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_SAVE_VERIFY") > 0;
+	int mode = s_DbStmtVerifyMode.load();
+	return mode < 0 ? s_On : mode > 0;
+}
+
+void AuDbStmt::SetMode(int oneTrip, int verify)
+{
+	s_DbStmtOneTripMode.store(oneTrip);
+	s_DbStmtVerifyMode.store(verify);
+}
+
+void AuDbStmt::Counts(quint64& statements, quint64& verified, quint64& mismatched)
+{
+	statements = s_DbStmtCount;
+	verified = s_DbStmtVerified;
+	mismatched = s_DbStmtMismatched;
+}
+
+bool AuDbStmt::prepare(const QString& sq)
+{
+	m_Values.clear();
+	m_Queued = -1;
+	m_Local = OneTrip();
+	if(m_Local)
+	{
+		m_Sql = sq;
+		return true;
+	}
+	return m_Query.prepare(sq);
+}
+
+void AuDbStmt::addBindValue(const QVariant& value)
+{
+	if(m_Local)
+		m_Values.append(value);
+	else
+		m_Query.addBindValue(value);
+}
+
+void AuDbStmt::setDirect(bool direct)
+{
+	m_Direct = direct;
+}
+
+int AuDbStmt::numRowsAffected() const
+{
+	if(m_Queued >= 0)
+	{
+		if(AuDbBatch::Current())
+			AuDbBatch::Current()->InsertIfMissing(m_Queued);
+		return 1;
+	}
+	return m_Query.numRowsAffected();
+}
+
+QSqlError AuDbStmt::lastError() const
+{
+	return m_Query.lastError();
+}
+
+QString AuDbStmt::Rendered(bool& ok) const
+{
+	ok = false;
+	const QSqlDriver* driver = m_Db.driver();
+	if(!driver)
+		return QString();
+	QString out;
+	out.reserve(m_Sql.size() + 32 * m_Values.size());
+	int n = 0;
+	QChar quote;
+	bool quoted = false;
+	for(int i = 0; i < m_Sql.size(); i++)
+	{
+		const QChar c = m_Sql.at(i);
+		if(quoted)
+		{
+			out += c;
+			if(c == quote)
+				quoted = false;
+			continue;
+		}
+		if(c == QLatin1Char('\'') || c == QLatin1Char('"'))
+		{
+			quoted = true;
+			quote = c;
+			out += c;
+			continue;
+		}
+		if(c == QLatin1Char('?'))
+		{
+			if(n >= m_Values.size())
+				return QString();
+			const QVariant& value = m_Values.at(n++);
+			QSqlField field;
+			field.setType(value.type());
+			if(value.isNull())
+				field.clear();
+			else
+				field.setValue(value);
+			out += driver->formatValue(field);
+			continue;
+		}
+		out += c;
+	}
+	ok = n == m_Values.size();
+	return out;
+}
+
+QString AuDbStmt::RowHash(const QString& table, const QString& id) const
+{
+	QSqlQuery q(QString(), m_Db);
+	if(!q.exec(QString("SELECT md5(t::text) FROM %1 t WHERE id=%2;").arg(table, id)) || !q.next())
+		return QString();
+	return q.value(0).toString();
+}
+
+bool AuDbStmt::VerifiedExec(const QString& sql)
+{
+	static const QRegularExpression re("^\\s*UPDATE\\s+(\\w+)\\s.*\\bWHERE\\s+id\\s*=\\s*(\\d+)\\s*;?\\s*$",
+			QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
+	QRegularExpressionMatch match = re.match(m_Sql);
+	QSqlQuery aux(QString(), m_Db);
+	if(!match.hasMatch() || !aux.exec("SAVEPOINT au_stmt_verify;"))
+		return m_Query.exec(sql);
+	const QString table = match.captured(1);
+	const QString id = match.captured(2);
+	bool oldOk = false;
+	int oldRows = -1;
+	QString oldHash;
+	{
+		QSqlQuery old(QString(), m_Db);
+		old.prepare(m_Sql);
+		for(int i = 0; i < m_Values.size(); i++)
+			old.addBindValue(m_Values.at(i));
+		oldOk = old.exec();
+		oldRows = oldOk ? old.numRowsAffected() : -1;
+		oldHash = oldOk ? RowHash(table, id) : QString();
+	}
+	aux.exec("ROLLBACK TO SAVEPOINT au_stmt_verify;");
+	bool ok = m_Query.exec(sql);
+	int rows = ok ? m_Query.numRowsAffected() : -1;
+	QString hash = ok ? RowHash(table, id) : QString();
+	aux.exec("RELEASE SAVEPOINT au_stmt_verify;");
+	s_DbStmtVerified++;
+	if(ok != oldOk || rows != oldRows || hash != oldHash)
+	{
+		s_DbStmtMismatched++;
+		qWarning() << "AuDbStmt verify MISMATCH" << table << id << "ok" << oldOk << ok << "rows" << oldRows << rows
+				<< "hash" << oldHash << hash;
+	}
+	return ok;
+}
+
+bool AuDbStmt::exec()
+{
+	if(!m_Local)
+		return m_Query.exec();
+	bool ok = false;
+	QString sql = Rendered(ok);
+	if(!ok && AuDbBatch::Current())
+		AuDbBatch::Current()->Flush();
+	if(!ok)
+	{
+		m_Query.prepare(m_Sql);
+		for(int i = 0; i < m_Values.size(); i++)
+			m_Query.addBindValue(m_Values.at(i));
+		return m_Query.exec();
+	}
+	s_DbStmtCount++;
+	if(m_Direct && AuDbBatch::Current())
+		AuDbBatch::Current()->Flush();
+	else if(AuDbBatch::Current())
+	{
+		m_Queued = AuDbBatch::Current()->Add(sql);
+		return true;
+	}
+	if(Verify())
+		return VerifiedExec(sql);
+	return m_Query.exec(sql);
+}

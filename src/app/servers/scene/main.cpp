@@ -12,12 +12,46 @@
 #include "aumaillib.h"
 #include "aumodelres.h"
 #include "daatom.h"
+#include <QTimer>
 #include <iostream>
 #include <signal.h>
+#include <time.h>
+
+namespace
+{
+volatile sig_atomic_t s_PendingSignal = 0;
+volatile sig_atomic_t s_HandlingSignal = 0;
+volatile time_t s_PendingSince = 0;
+const int s_SignalStuckSecs = 60;
+
+void HandlePendingSignal()
+{
+	const int value = s_PendingSignal;
+	if(!value || s_HandlingSignal)
+		return;
+	s_HandlingSignal = 1;
+	s_PendingSignal = 0;
+	auSceneServerApp->HandleSignal(value);
+	s_HandlingSignal = 0;
+}
+}
 
 void SignalHandler(int value)
 {
-	auSceneServerApp->HandleSignal(value);
+#if defined(Q_OS_WIN)
+	signal(value, SignalHandler);
+#else
+	if(value == SIGPIPE || value == SIGHUP)
+		return;
+#endif
+	if(s_HandlingSignal)
+		return;
+	const bool stuck = s_PendingSignal && time(0) - s_PendingSince >= s_SignalStuckSecs;
+	if(!s_PendingSignal)
+		s_PendingSince = time(0);
+	s_PendingSignal = value;
+	if(stuck && auSceneServerApp)
+		HandlePendingSignal();
 }
 
 int main(int argc, char** argv)
@@ -59,6 +93,9 @@ int main(int argc, char** argv)
 				vonly = true;
 			}
 		}
+		QTimer signalTimer;
+		QObject::connect(&signalTimer, &QTimer::timeout, &signalTimer, []() { HandlePendingSignal(); });
+		signalTimer.start(200);
 		if(!vonly)
 			returnValue = a.exec();
 	}

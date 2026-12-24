@@ -5,6 +5,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daarena.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucommpacket.h"
@@ -375,7 +376,7 @@ void DaArena::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Arena (id,idp, locX,locY,locZ, rotX,rotY,rotZ, timeCreate,timeModified,timeTock,timeDeath, "
 			"matchState,matchType,maximizeShipTL,maxShipTL,name,opponentDesignsOk,password,shipDesign,spawnCrew,"
 			"spawnOfficer,spawnPassengers,spawnTroops,spawnVehicles,teamShips,team1Ships,team2ships"
@@ -436,7 +437,7 @@ void DaArena::Update(QSqlDatabase& db) const
 			"spawnCrew=?, spawnOfficer=?, spawnPassengers=?, spawnTroops=?, spawnVehicles=?, teamShips=?, "
 			"team1Ships=?, team2ships=? "
 			"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -500,9 +501,8 @@ DaArena* DaArena::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& par
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_arena");
 	while(qa.next())
 	{
 		DaArena *pnu = new DaArena;

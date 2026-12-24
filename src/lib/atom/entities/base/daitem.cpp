@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daitem.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucombat.h"
@@ -1141,7 +1142,7 @@ void DaItem::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Item (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 				"timeCreate,timeModified,timeTock,timeDeath, item,atRest,vecX,"
 				"vecY,vecZ,cid,ownerId,ownerName,ownerEmpire,staticDisplay,staticRoom"
@@ -1204,7 +1205,7 @@ void DaItem::Update(QSqlDatabase& db) const
 				"rotZ=?, timeModified=?, timeTock=?, timeDeath=?, item=?, "
 				"atRest=?, vecX=?, vecY=?, vecZ=?, cid=?, ownerId=?, ownerName=?, ownerEmpire=?, staticDisplay=?, staticRoom=? "
 				"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1269,9 +1270,8 @@ DaItem* DaItem::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& paren
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_item");
 	while(qa.next())
 	{
 		DaItem *pnu = new DaItem;

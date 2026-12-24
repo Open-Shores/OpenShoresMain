@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dagalaxy.h"
+#include "audbload.h"
 //
 #include <audice.h>
 #include <auglobal.h>
@@ -879,7 +880,7 @@ void DaGalaxy::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Galaxy (id, idp, locX,locY,locZ, rotX,rotY,rotZ, "
 				"timeCreate, timeModified, timeTock, timeDeath, galaxy) VALUES "
 				"(?, ?, ?,?,?, ?,?,?, ?, ?, ?, ?, ?);");
@@ -916,7 +917,7 @@ void DaGalaxy::Update(QSqlDatabase& db) const
 	sq = QString("UPDATE a_Galaxy SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, "
 				"rotZ=?, timeModified=?, timeTock=?, timeDeath=? "
 				"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -961,9 +962,8 @@ DaGalaxy* DaGalaxy::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& p
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq);
 	while(qa.next())
 	{
 		DaGalaxy *pnu = new DaGalaxy;

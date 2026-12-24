@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "davehicle.h"
+#include "audbload.h"
 #include "dasentient.h"
 #include "daworldll.h"
 //
@@ -5747,7 +5748,7 @@ void DaVehicle::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Vehicle (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 			"timeCreate,timeModified,timeTock,timeDeath, "
@@ -5855,7 +5856,7 @@ void DaVehicle::Update(QSqlDatabase& db) const
 			"allegiance=?, arenaTeam=?, conditions=?, damageHistory=?, cid=?, actBits=?, atRest=?, vecX=?, vecY=?, vecZ=?, "
 			"throttle=?, throttleLateral=?, throttleLong=?, throttleVertical=?, switches=?, "
 			"fuel=?, hp=?, ord=?, motherShip=?, motherShipName=? WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -5965,9 +5966,8 @@ DaVehicle* DaVehicle::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId&
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_vehicle");
 	while(qa.next())
 	{
 		DaVehicle *pnu = new DaVehicle;

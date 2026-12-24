@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dauniverse.h"
+#include "audbload.h"
 //
 #include <auglobal.h>
 #include "daatomlist.h"
@@ -121,7 +122,7 @@ void DaUniverse::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Universe (id,idp, locX,locY,locZ, rotX,rotY,rotZ, "
 			"timeCreate,timeModified,timeTock,timeDeath) "
@@ -157,7 +158,7 @@ void DaUniverse::Update(QSqlDatabase& db) const
 
 	QString sq = QString("UPDATE a_Universe SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, rotZ=?, timeModified=?, "
 			"timeTock=?, timeDeath=? WHERE id=%1;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(0);	// Universe is never subordinate to anyone.
 	//qa.addBindValue(ParentId().GetID());
@@ -201,9 +202,8 @@ DaUniverse* DaUniverse::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuI
 	if(!idToLoad.IsNull())
 		sq += QString(" WHERE id=%1").arg(idToLoad.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq);
 	while(qa.next())
 	{
 		DaUniverse *pnu = new DaUniverse;

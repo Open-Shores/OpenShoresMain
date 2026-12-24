@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dasolarsystem.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "audice.h"
@@ -44,6 +45,7 @@
 #include "dgdata.h"
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSqlRecord>
 #include <QVariant>
 #include <QVector>
 #include <QElapsedTimer>
@@ -4032,7 +4034,7 @@ void DaSolarSystem::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_SolarSystem (id, idp, locX,locY,locZ, rotX,rotY,rotZ, "
 				"timeCreate, timeModified, timeTock, timeDeath, "
 				"name,wormholes,exploredBy,scannedBy,lastActiveLand,lastVisit,lastOfficerVisit, "
@@ -4120,7 +4122,7 @@ void DaSolarSystem::Update(QSqlDatabase& db) const
 	QString sq;
 	// Master server only updates the 'detectedBy' field. It sometimes updates wormholes, when they get finalized.
 	// Worker server never updates the 'detectedBy' field. It often updates wormholes, when they get explored.
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	if(isMaster && wormsFinalized)
 	{
 		sq = QString("UPDATE a_SolarSystem SET wormholes=?, detectedBy=? WHERE id=%1;").arg(Id().GetID());
@@ -4272,7 +4274,7 @@ void DaSolarSystem::Update(QSqlDatabase& db) const
 // Returns 0 if 'idToLoad' == 0, which loads all atoms subordinate to 'aParent'.
 // Returns address of loaded atom if 'idToLoad' != 0 and it is successfully loaded.
 DaSolarSystem* DaSolarSystem::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, LOADSUBATOMS loadWhat,
-		const AuId& idToLoad)
+		const AuId& idToLoad, const QString& sectorIds)
 {
 	bool isMaster = g_Au.IsSceneMaster();
 	bool isWorker = g_Au.IsSceneWorker();
@@ -4297,12 +4299,17 @@ DaSolarSystem* DaSolarSystem::LoadSubatoms(AuEther& ether, QSqlDatabase& db, con
 				"FROM a_SolarSystem WHERE ");
 	if(!idToLoad.IsNull())
 		sq += " id=" + QVariant(idToLoad.GetID()).toString();
+	else if(!sectorIds.isEmpty())
+	{
+		sq.replace("FROM a_SolarSystem", ",idp FROM a_SolarSystem");
+		sq += " idp IN (" + sectorIds + ")";
+	}
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() && sectorIds.isEmpty() ? parentId : AuId(), "a_solarsystem");
+	const int idpColumn = sectorIds.isEmpty() ? -1 : qa.columns() - 1;
 	while(qa.next())
 	{
 		DaSolarSystem *pnu = new DaSolarSystem;
@@ -4318,7 +4325,7 @@ DaSolarSystem* DaSolarSystem::LoadSubatoms(AuEther& ether, QSqlDatabase& db, con
 			double rx = qa.value(qv++).toDouble();
 			double ry = qa.value(qv++).toDouble();
 			double rz = qa.value(qv++).toDouble();
-			AuAtomPos pos(parentId, vx,vy,vz, rx,ry,rz);
+			AuAtomPos pos(idpColumn < 0 ? parentId : AuId(qa.value(idpColumn).toUInt()), vx,vy,vz, rx,ry,rz);
 			pnu->SetPosAndOrient(pos);
 
 			QDateTime tmCreated = qa.value(qv++).toDateTime();

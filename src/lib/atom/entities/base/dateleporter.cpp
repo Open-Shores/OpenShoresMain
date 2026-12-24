@@ -5,6 +5,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dateleporter.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "augleffects.h"
@@ -609,7 +610,7 @@ void DaTeleporter::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Teleporter (id,idp,locX,locY,locZ,rotX,rotY,rotZ,timeCreate,timeModified,timeTock,"
 			"timeDeath, node,maxRange,spotType,teleporters) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, ?,?,?,?);");
 	qa.prepare(sq);
@@ -670,7 +671,7 @@ void DaTeleporter::Update(QSqlDatabase& db) const
 	QString sq;
 	sq = QString("UPDATE a_Teleporter SET idp=?, locX=?, locY=?, locZ=?, rotX=?, rotY=?, rotZ=?, timeModified=?, "
 			"timeTock=?, timeDeath=?, spotType=?, teleporters=? WHERE id=%1;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -729,9 +730,8 @@ DaTeleporter* DaTeleporter::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_teleporter");
 	while(qa.next())
 	{
 		DaTeleporter *pnu = new DaTeleporter;

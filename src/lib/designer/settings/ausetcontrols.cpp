@@ -253,12 +253,14 @@ AuSetControls::AuSetControls(QWidget *parent) : QWidget(parent)
 	lay->addWidget(mouseInvert, row,0, 1,2);
 	row++;
 
-#if defined(Q_OS_WIN)
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
 	QCheckBox* mouseRaw = new QCheckBox(tr("Raw Mouse Input"));
 	mouseRaw->setCheckState(g_AuClient.MouseRaw()?Qt::Checked:Qt::Unchecked);
+#if defined(Q_OS_WIN)
 	mouseRaw->setToolTip(tr("<html>When checked, mouse look reads the mouse directly, so Windows pointer speed and "
 				"<i>Enhance pointer precision</i> do not change how far you turn. The same hand movement always turns "
 				"the same amount.</html>"));
+#endif
 	connect(mouseRaw, SIGNAL(stateChanged(int)), SLOT(SetMouseRaw(int)));
 	lay->addWidget(mouseRaw, row,0, 1,2);
 	row++;

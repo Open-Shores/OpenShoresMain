@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "danpc.h"
+#include "audbload.h"
 #include "aunaming.h"
 //
 #include "auatomchat.h"
@@ -254,7 +255,7 @@ void DaNpc::Insert(QSqlDatabase& db) const
 	AuPoint vLoc = pos.Translation();
 	AuPoint vRot = pos.Rotation();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq("INSERT INTO a_Npc (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 			"timeCreate,timeModified,timeTock,timeDeath,"
 			"name,allegiance,arenaTeam,conditions,damageHistory, "
@@ -439,7 +440,7 @@ void DaNpc::Update(QSqlDatabase& db) const
 			"sectorname=?, systemid=?, systemname=?, worldid=?, worldname=?, worldBodyType=?, galaxy=?, homesick=?, homesickTime=?, "
 			"portBd=?, garrisonBd=?, story=?, wantCID=?, wantQ=?, wantEoO=?, wantIns=? "
 			"WHERE id=%1;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -617,9 +618,8 @@ DaNpc* DaNpc::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentI
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_npc");
 	while(qa.next())
 	{
 		DaNpc *pnu = new DaNpc;

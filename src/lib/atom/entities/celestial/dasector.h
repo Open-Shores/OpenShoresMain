@@ -286,7 +286,10 @@ public:
 	// 'idToLoad' is the sector id to load when 'atLoc' is 0,0.
 	// 'idToLoad' is the parent galaxy id when 'atLoc' is not 0,0.
 	static DaSector* LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId, LOADSUBATOMS loadWhat,
-			const AuId& idToLoadOrGalaxy=AuId(0), const AuPoint* atLoc=0);
+			const AuId& idToLoadOrGalaxy=AuId(0), const AuPoint* atLoc=0, const QString& where=QString(), QStringList* loadedIds=0);
+	static QStringList LoadTogether(AuEther& ether, QSqlDatabase& db, const AuId& galaxyId, LOADSUBATOMS loadWhat,
+			const QStringList& idsOrLocs, bool areIds);
+	static QString LocKey(const AuPoint& loc);
 	virtual void Insert(QSqlDatabase& db) const;	// Insert first time database record.
 	virtual void Update(QSqlDatabase& db) const;	// Update existing database record.
 };

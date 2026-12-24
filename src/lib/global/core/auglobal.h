@@ -2563,10 +2563,16 @@ public:
 		return true;
 	}
 
+	static inline bool LockProbeRead()
+	{
+		static const bool s_On = qEnvironmentVariableIntValue("AU_LOCK_PROBE_READ") > 0;
+		return s_On;
+	}
+
 	// Tests the building designs lock for deadlock.
 	inline bool TestBdLock()
 	{
-		if(m_rwBdDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
+		if(LockProbeRead() ? m_rwBdDesigns.tryLockForRead(3000) : m_rwBdDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
 		{
 			m_rwBdDesigns.unlock();				// Let it go as soon as I get it.
 			return true;						// I am not deadlocked.
@@ -2577,7 +2583,7 @@ public:
 	// Tests the data lock for deadlock.
 	inline bool TestDataLock()
 	{
-		if(m_rwData.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
+		if(LockProbeRead() ? m_rwData.tryLockForRead(3000) : m_rwData.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
 		{
 			m_rwData.unlock();				// Let it go as soon as I get it.
 			return true;					// I am not deadlocked.
@@ -2603,7 +2609,7 @@ public:
 	// Tests the building designs lock for deadlock.
 	inline bool TestItLock()
 	{
-		if(m_rwItDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
+		if(LockProbeRead() ? m_rwItDesigns.tryLockForRead(3000) : m_rwItDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
 		{
 			m_rwItDesigns.unlock();				// Let it go as soon as I get it.
 			return true;						// I am not deadlocked.
@@ -2614,7 +2620,7 @@ public:
 	// Tests the spacecraft designs lock for deadlock.
 	inline bool TestScLock()
 	{
-		if(m_rwScDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
+		if(LockProbeRead() ? m_rwScDesigns.tryLockForRead(3000) : m_rwScDesigns.tryLockForWrite(3000))	// Attempt to acquire the lock but don't wait forever.
 		{
 			m_rwScDesigns.unlock();				// Let it go as soon as I get it.
 			return true;						// I am not deadlocked.

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daworldring.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aunoise.h"
@@ -1042,7 +1043,7 @@ void DaWorldRing::Insert(QSqlDatabase& db) const
 	if(system)
 		systemId = system->Id();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 
 	// Assemble an INSERT query.
 	QString fields("id,idp, locX,locY,locZ, rotX,rotY,rotZ, timeCreate,timeModified,timeTock,timeDeath, "
@@ -1093,7 +1094,7 @@ void DaWorldRing::Update(QSqlDatabase& db) const
 			"name=?");
 	sq += QString(" WHERE id=%1;").arg(Id().GetID());
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -1143,9 +1144,8 @@ DaWorldRing* DaWorldRing::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const A
 		sq += QString("id=%1;").arg(idToLoad.GetID());
 	else
 		sq += QString("idp=%1;").arg(parentId.GetID());
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_worldring");
 	while(qa.next())
 	{
 		DaWorldRing *pnu = new DaWorldRing;

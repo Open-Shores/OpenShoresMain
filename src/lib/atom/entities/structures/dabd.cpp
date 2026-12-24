@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "dabd.h"
+#include "audbload.h"
 #include <QHash>
 #include <QVarLengthArray>
 #include "aunaming.h"
@@ -70,6 +71,9 @@
 #include "psfiresmoketrail.h"
 #include "pslandingsystem.h"
 #include "pslaunchsystem.h"
+#include <QDateTime>
+#include <QHash>
+#include <QMutex>
 #include <QSqlError>
 #include <QSqlQuery>
 
@@ -1575,6 +1579,87 @@ DaBd::~DaBd()
 	if(m_AV)
 		delete m_AV;
 	delete m_EventLog;
+}
+
+namespace
+{
+struct AuReportSave
+{
+	quint32 m_Serial = 0;
+	qint64 m_Saved = -1;
+	qint64 m_FullAtMs = 0;
+};
+QMutex s_ReportSaveLock;
+QHash<quint32, AuReportSave> s_ReportSaves;
+QVector<QPair<quint32, quint32>> s_ReportPending;
+std::atomic<int> s_ReportDeltaMode(-1);
+std::atomic<quint64> s_ReportFull(0);
+std::atomic<quint64> s_ReportDelta(0);
+const int s_ReportTailBytes = 14;
+const int s_ReportCheckBytes = 64;
+const qint64 s_ReportFullEveryMs = 3600 * 1000;
+
+bool ReportDeltaOn()
+{
+	static const bool s_On = qEnvironmentVariableIntValue("AU_SAVE_CITYHIST") > 0;
+	const int mode = s_ReportDeltaMode.load();
+	return mode < 0 ? s_On : mode > 0;
+}
+
+void ReportChanged(quint32 id, bool loaded)
+{
+	QMutexLocker locker(&s_ReportSaveLock);
+	AuReportSave& save = s_ReportSaves[id];
+	if(loaded)
+	{
+		save.m_Saved = save.m_Serial;
+		save.m_FullAtMs = QDateTime::currentMSecsSinceEpoch();
+	}
+	else
+		save.m_Serial++;
+}
+
+bool ReportDeltaAllowed(quint32 id, quint32& serial)
+{
+	QMutexLocker locker(&s_ReportSaveLock);
+	QHash<quint32, AuReportSave>::const_iterator it = s_ReportSaves.constFind(id);
+	serial = it == s_ReportSaves.cend() ? 0 : (*it).m_Serial;
+	return it != s_ReportSaves.cend() && (*it).m_Saved == (qint64)(*it).m_Serial &&
+			QDateTime::currentMSecsSinceEpoch() - (*it).m_FullAtMs < s_ReportFullEveryMs;
+}
+
+void ReportWrittenFull(quint32 id, quint32 serial)
+{
+	QMutexLocker locker(&s_ReportSaveLock);
+	s_ReportPending.append(qMakePair(id, serial));
+}
+}
+
+void DaBd::ReportSavesCommitted(bool committed)
+{
+	QMutexLocker locker(&s_ReportSaveLock);
+	if(committed)
+	{
+		const qint64 now = QDateTime::currentMSecsSinceEpoch();
+		for(int i = 0; i < s_ReportPending.size(); i++)
+		{
+			AuReportSave& save = s_ReportSaves[s_ReportPending.at(i).first];
+			save.m_Saved = s_ReportPending.at(i).second;
+			save.m_FullAtMs = now;
+		}
+	}
+	s_ReportPending.clear();
+}
+
+void DaBd::SetReportDeltaMode(int mode)
+{
+	s_ReportDeltaMode.store(mode);
+}
+
+void DaBd::ReportDeltaCounts(quint64& full, quint64& delta)
+{
+	full = s_ReportFull;
+	delta = s_ReportDelta;
 }
 
 DaBd::DaBd(const DaBd& rhs) : DaCapsule(rhs)
@@ -5985,7 +6070,7 @@ void DaBd::Insert(QSqlDatabase& db) const
 	flds += ",couriers";
 	vals += ",?";
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Bd (id,idp,locX,locY,locZ,rotX,rotY,rotZ, timeCreate,timeModified,timeTock,timeDeath, "
 			"name,allegiance,arenaTeam,conditions,damageHistory, "
@@ -6303,6 +6388,8 @@ void DaBd::Insert(QSqlDatabase& db) const
 		QDataStream out(&ba, QIODevice::WriteOnly);
 		out.setVersion(QDataStream::Qt_4_1);
 		m_BdLock.lockForRead();
+		quint32 reportSerial = 0;
+		ReportDeltaAllowed(Id().GetID(), reportSerial);
 		m_ReportHistory >> out;
 		out << m_ReportPopBirths;
 		out << m_ReportPopIndigenousArr;
@@ -6316,6 +6403,8 @@ void DaBd::Insert(QSqlDatabase& db) const
 		out << m_ReportPopWanderersArr;
 		out << m_ReportPopWanderersDep;
 		m_BdLock.unlock();
+		ReportWrittenFull(Id().GetID(), reportSerial);
+		s_ReportFull++;
 		qa.addBindValue(ba);
 	}
 	qa.addBindValue(m_tmReport.UTC());
@@ -6405,7 +6494,35 @@ void DaBd::Update(QSqlDatabase& db) const
 			"WHERE id=%1;")
 		.arg(Id().GetID())
 		.arg(flds);
-	QSqlQuery qa(QString(), db);
+	QByteArray reportBa;
+	quint32 reportSerial = 0;
+	bool reportAllowed = false;
+	{
+		QByteArray& ba = reportBa;
+		QDataStream out(&ba, QIODevice::WriteOnly);
+		out.setVersion(QDataStream::Qt_4_1);
+		m_BdLock.lockForRead();
+		reportAllowed = ReportDeltaOn() && ReportDeltaAllowed(Id().GetID(), reportSerial);
+		m_ReportHistory >> out;
+		out << m_ReportPopBirths;
+		out << m_ReportPopIndigenousArr;
+		out << m_ReportPopTravellersArr;
+		out << m_ReportPopIndigenousDep;
+		out << m_ReportPopTravellersDep;
+		out << m_ReportPopDeaths;
+		out << (quint32)0;
+		out << m_ReportPopSeafarersArr;
+		out << m_ReportPopSeafarersDep;
+		out << m_ReportPopWanderersArr;
+		out << m_ReportPopWanderersDep;
+		m_BdLock.unlock();
+	}
+	const int reportHistoryBytes = reportBa.size() - s_ReportTailBytes;
+	const bool reportDelta = reportAllowed && reportHistoryBytes >= s_ReportCheckBytes;
+	if(reportDelta)
+		sq.replace("reportHist=?,", "reportHist=CASE WHEN octet_length(reportHist)=? AND substring(reportHist from ? for 64)=? "
+				"THEN overlay(reportHist placing ? from ?) ELSE reportHist END,");
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -6700,26 +6817,20 @@ void DaBd::Update(QSqlDatabase& db) const
 		m_TurretPosLock.unlock();
 		qa.addBindValue(ba);
 	}
+	if(reportDelta)
 	{
-		// City report history
-		QByteArray ba;
-		QDataStream out(&ba, QIODevice::WriteOnly);
-		out.setVersion(QDataStream::Qt_4_1);
-		m_BdLock.lockForRead();
-		m_ReportHistory >> out;
-		out << m_ReportPopBirths;
-		out << m_ReportPopIndigenousArr;
-		out << m_ReportPopTravellersArr;
-		out << m_ReportPopIndigenousDep;
-		out << m_ReportPopTravellersDep;
-		out << m_ReportPopDeaths;
-		out << (quint32)0;
-		out << m_ReportPopSeafarersArr;
-		out << m_ReportPopSeafarersDep;
-		out << m_ReportPopWanderersArr;
-		out << m_ReportPopWanderersDep;
-		m_BdLock.unlock();
-		qa.addBindValue(ba);
+		qa.addBindValue(reportBa.size());
+		qa.addBindValue(reportHistoryBytes - s_ReportCheckBytes + 1);
+		qa.addBindValue(reportBa.mid(reportHistoryBytes - s_ReportCheckBytes, s_ReportCheckBytes));
+		qa.addBindValue(reportBa.right(s_ReportTailBytes));
+		qa.addBindValue(reportHistoryBytes + 1);
+		s_ReportDelta++;
+	}
+	else
+	{
+		qa.addBindValue(reportBa);
+		ReportWrittenFull(Id().GetID(), reportSerial);
+		s_ReportFull++;
 	}
 	qa.addBindValue(m_tmReport.UTC());
 	qa.addBindValue(cityPop);
@@ -6784,9 +6895,8 @@ DaBd* DaBd::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId,
 	else
 		sq += " idp=" + QVariant(parentId.GetID()).toString();
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_bd");
 	while(qa.next())
 	{
 		DaBd *pnu = new DaBd;
@@ -7217,6 +7327,7 @@ DaBd* DaBd::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuId& parentId,
 				QDataStream in(ba);
 				in.setVersion(QDataStream::Qt_4_1);
 				pnu->m_ReportHistory << in;
+				ReportChanged(id, true);
 				in >> pnu->m_ReportPopBirths;
 				in >> pnu->m_ReportPopIndigenousArr;
 				in >> pnu->m_ReportPopTravellersArr;
@@ -12187,6 +12298,7 @@ void DaBd::CityCycle()
 	m_BdLock.lockForWrite();
 	bool facilityChange = m_ReportHistory.IsEmpty() || m_ReportHistory.Last().m_Industries != report.m_Industries;
 	m_ReportHistory.Append(report);
+	ReportChanged(Id().GetID(), false);
 	m_tmReport.Set();
 	m_BdLock.unlock();
 
@@ -15958,11 +16070,9 @@ void DaBd::AnimateEffectTextures()
 	// Select damage texture based on overall damage level.
 	quint32 curHits = HitsDamageStructural();
 	quint32 maxHits = DesignHitsStructural();
-	int dmgIdx;
-	if(maxHits)
-		dmgIdx = curHits * 10 / maxHits;
-	else
-		dmgIdx = 0;
+	int dmgIdx = 0;
+	if(maxHits && (quint64)curHits*10 >= (quint64)maxHits*2)
+		dmgIdx = 1 + (int)(((quint64)curHits*10 - (quint64)maxHits*2)*9/((quint64)maxHits*8));
 	if(dmgIdx > 9)
 		dmgIdx = 9;
 	if(dmgIdx <= 0)
@@ -45838,6 +45948,7 @@ void DaBd::operator<<(QDataStream& in)
 	in >> m_FounderName;
 	in >> m_PlatformId;
 	in >> m_ReportHistory;
+	ReportChanged(Id().GetID(), false);
 	in >> ui8;
 	m_ResidentEcoRole = (ECOROLE)ui8;
 	in >> m_Residents;

@@ -5,6 +5,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daasteroid.h"
+#include "audbload.h"
 //
 #include "auatomrenderinfo.h"
 #include "aubox.h"
@@ -395,7 +396,7 @@ void DaAsteroid::Insert(QSqlDatabase& db) const
 	AuPoint vRot = pos.Rotation();
 	AuPoint vVec = Vector();
 
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	QString sq;
 	sq = QString("INSERT INTO a_Asteroid (id,idp,locX,locY,locZ,rotX,rotY,rotZ,"
 			"timeCreate,timeModified,timeTock,timeDeath, "
@@ -461,7 +462,7 @@ void DaAsteroid::Update(QSqlDatabase& db) const
 			"hits=?, size=?, targetId=?, targetTime=?, releaseTime=?, "
 			"spinAxis1X=?, spinAxis1Y=?, spinAxis1Z=?, spinSpeed1=?,  spinAxis2X=?, spinAxis2Y=?, spinAxis2Z=?, spinSpeed2=? "
 			"WHERE id=%2;").arg(Id().GetID());
-	QSqlQuery qa(QString(), db);
+	AuDbStmt qa(db);
 	qa.prepare(sq);
 	qa.addBindValue(pos.ParentId().GetID());
 	qa.addBindValue(FuzzyClamp(vLoc.x));
@@ -525,9 +526,8 @@ DaAsteroid* DaAsteroid::LoadSubatoms(AuEther& ether, QSqlDatabase& db, const AuI
 	else
 		sq += QString(" idp=%1").arg(parentId.GetID());
 	sq += ";";
-	QSqlQuery qa(QString(), db);
-	qa.prepare(sq);
-	qa.exec();
+	AuDbQuery qa(db);
+	AuDbLoad::Exec(qa, sq, idToLoad.IsNull() ? parentId : AuId(), "a_asteroid");
 	while(qa.next())
 	{
 		DaAsteroid *pnu = new DaAsteroid;
