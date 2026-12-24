@@ -21,6 +21,7 @@
 #include <QSettings>
 #include "auglobal.h"
 #include "auglsl.h"
+#include "auvolclouds.h"
 #include "auglmodelmaker.h"
 #include "oldshipconvert.h"
 #include <signal.h>
@@ -88,15 +89,28 @@ int main(int argc, char** argv)
 
 		{
 			QSettings::Format settingsFormat = QSettings::NativeFormat;
+			bool expGraphics = false;
 			for(int i=1; i<argc; i++)
+			{
 				if(QString::fromLocal8Bit(argv[i]) == "-ini")
 					settingsFormat = QSettings::IniFormat;
+				else if(QString::fromLocal8Bit(argv[i]) == "-exp")
+					expGraphics = true;
+			}
 			QSettings displaySettings(settingsFormat, QSettings::UserScope, "OpenShores", "OpenShores");
-			AuGLSLShader::SetPerPixelLighting(displaySettings.value(AuGlobal::PerPixelLightingKey(), false).toBool());
+			int graphicsStyle = displaySettings.value("/Settings/GraphicsStyle", -1).toInt();
+			if(graphicsStyle < 0 || graphicsStyle > 2)
+				graphicsStyle = displaySettings.value("/Settings/ExpGraphics", 0).toInt() == 1 ? 2 : 1;
+			bool classicGraphics = !expGraphics && graphicsStyle == 0;
+			AuGLSLShader::SetExpGraphics(expGraphics || graphicsStyle == 2);
+			AuVolClouds::SetClassic(classicGraphics);
+			AuGlobal::SetClassicGraphics(classicGraphics);
+			AuGLSLShader::SetPerPixelLighting(!classicGraphics
+					&& displaySettings.value(AuGlobal::PerPixelLightingKey(), false).toBool());
 			AuGLSLShader::SetPerPixelSkinGloss(displaySettings.value(AuGlobal::PerPixelSkinGlossKey(), .4).toFloat());
 			AuGLSLShader::SetPerPixelClothGloss(displaySettings.value(AuGlobal::PerPixelClothGlossKey(), .1).toFloat());
 			AuGLSLShader::SetPerPixelHairGloss(displaySettings.value(AuGlobal::PerPixelHairGlossKey(), .5).toFloat());
-			AuGLSLShader::SetShadows(displaySettings.value(AuGlobal::ShadowsKey(), false).toBool());
+			AuGLSLShader::SetShadows(!classicGraphics && displaySettings.value(AuGlobal::ShadowsKey(), false).toBool());
 			AuGLSLShader::SetShadowsDebug(displaySettings.value(AuGlobal::ShadowsDebugKey(), false).toBool());
 			AuGLSLShader::SetShadowMaps(displaySettings.value(AuGlobal::ShadowMapsKey(), true).toBool());
 			AuGLSLShader::SetShadowMapSoftness(displaySettings.value(AuGlobal::ShadowMapSoftnessKey(), 1).toInt());

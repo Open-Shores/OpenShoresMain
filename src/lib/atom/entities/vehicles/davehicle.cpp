@@ -5278,6 +5278,7 @@ void DaVehicle::RenderEnvironmentObject(const AuMatrix4x4& projection, AuAtomRen
 	float ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB;
 	bool sunsBlocked;
 	SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(), sunsBlocked);
+	AuGLSLShader::SetExpInterior(IsInsideCapsule());
 	AuPoint ambientUp = model.ProjectVector(GravityNormal());
 
 	// Disable suns when they are blocked at my location. Prepare to restore them.

@@ -9599,7 +9599,7 @@ static int TerrainShadowLod(int cascade)
 static int TerrainDetailLod(const AuGLTriVAO& vao, const AuPoint& viewer)
 {
 	static AuTimedSetting s_Setting("/Settings/TerrainDetail", 1);
-	int detail = s_Setting.Value();
+	int detail = AuVolClouds::Classic() ? 0 : s_Setting.Value();
 	if(detail <= 0 || !vao.HasBound())
 		return 0;
 	double range = sqrt(g_Au.DetailedTerrainRangeFt2());

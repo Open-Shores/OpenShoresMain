@@ -8,6 +8,7 @@
 #include "auNebula.h"
 //
 #include "auatomrenderinfo.h"
+#include "auexpsky.h"
 #include "auglobal.h"
 #include "aunoise.h"
 #include "auvolclouds.h"
@@ -21,6 +22,10 @@
 #include <QHash>
 #include <QImage>
 #include <QOpenGLContext>
+#include <QOpenGLBuffer>
+#include <QOpenGLExtraFunctions>
+#include <QPointer>
+#include <memory>
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <algorithm>
@@ -37,6 +42,24 @@
 #define NEB_BAKE_SLOW_MS 40
 #define NEB_BAKE_FAST_MS 22
 #define NEB_BAKE_SHRINK_MS 15000
+
+struct ExpNebPack
+{
+	ExpNebPack() : buffer(QOpenGLBuffer::PixelPackBuffer), context(QOpenGLContext::currentContext()), fence(0), offset(0)
+	{
+	}
+
+	~ExpNebPack()
+	{
+		if(fence && context && context == QOpenGLContext::currentContext())
+			context->extraFunctions()->glDeleteSync(fence);
+	}
+
+	QOpenGLBuffer						buffer;
+	QPointer<QOpenGLContext>			context;
+	GLsync								fence;
+	int									offset;
+};
 
 struct auNebulaBake
 {
@@ -68,6 +91,7 @@ struct auNebulaBake
 	QElapsedTimer						m_DoneAt;
 	QString								m_File;
 	int									m_SaveFace;
+	std::unique_ptr<ExpNebPack>				m_Pack;
 	QByteArray							m_Raw;
 };
 
@@ -208,6 +232,7 @@ static void NebPauseOthers(const auNebula* keep, AuGLEffects& re)
 		auNebulaBake* b = *bi;
 		if(b->m_Done)
 		{
+			b->m_Pack.reset();
 			if(b->m_Prev)
 			{
 				NebSetShown(bi.key()->m_img, &re);
@@ -395,6 +420,77 @@ static void NebFinish(AuGLEffects& re, auNebulaBake& b, GLuint img)
 		b.m_SaveFace = 0;
 }
 
+static bool ExpNebSave(AuGLEffects& re, auNebulaBake& b, GLuint img, int pane)
+{
+	if(!b.m_Pack)
+		b.m_Pack.reset(new ExpNebPack);
+	ExpNebPack& p = *b.m_Pack;
+	if(p.context != QOpenGLContext::currentContext())
+		return false;
+	if(p.fence)
+	{
+		GLenum status = re.glClientWaitSync(p.fence, 0, 0);
+		if(status == GL_TIMEOUT_EXPIRED)
+			return true;
+		if(status == GL_WAIT_FAILED)
+			return false;
+		re.glDeleteSync(p.fence);
+		p.fence = 0;
+		p.offset = 0;
+	}
+	GLint oldPack = 0;
+	re.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &oldPack);
+	if(!p.buffer.isCreated())
+	{
+		p.buffer.setUsagePattern(QOpenGLBuffer::StreamRead);
+		if(!p.buffer.create() || !p.buffer.bind())
+			return false;
+		p.buffer.allocate(pane);
+		p.offset = pane;
+		bool allocated = p.buffer.size() == pane;
+		re.glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPack);
+		if(!allocated)
+			return false;
+	}
+	if(!p.buffer.bind())
+		return false;
+	if(p.offset == pane)
+	{
+		GLint cube = 0, align = 0, row = 0, skipX = 0, skipY = 0;
+		re.glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &cube);
+		re.glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+		re.glGetIntegerv(GL_PACK_ROW_LENGTH, &row);
+		re.glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipX);
+		re.glGetIntegerv(GL_PACK_SKIP_ROWS, &skipY);
+		re.glPixelStorei(GL_PACK_ALIGNMENT, 4);
+		re.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+		re.glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+		re.glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+		re.glBindTexture(GL_TEXTURE_CUBE_MAP, img);
+		re.glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + b.m_SaveFace, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+		p.fence = re.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		re.glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+		re.glPixelStorei(GL_PACK_ALIGNMENT, align);
+		re.glPixelStorei(GL_PACK_ROW_LENGTH, row);
+		re.glPixelStorei(GL_PACK_SKIP_PIXELS, skipX);
+		re.glPixelStorei(GL_PACK_SKIP_ROWS, skipY);
+		re.glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPack);
+		return p.fence && re.glGetError() == GL_NO_ERROR;
+	}
+	int n = MIN(pane - p.offset, 1024*1024);
+	bool ok = p.buffer.read(p.offset, b.m_Raw.data() + b.m_SaveFace*pane + p.offset, n);
+	re.glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPack);
+	if(!ok)
+		return false;
+	p.offset += n;
+	if(p.offset == pane && ++b.m_SaveFace == 6)
+	{
+		NebWriteCubeLater(b.m_File, b.m_PaneSize, b.m_Raw);
+		b.m_Raw = QByteArray();
+	}
+	return true;
+}
+
 static void NebSaveStep(AuGLEffects& re, auNebulaBake& b, GLuint img)
 {
 	if(b.m_SaveFace < 0 || b.m_SaveFace >= 6 || !img || b.m_DoneAt.elapsed() < NEB_BAKE_SAVE_DELAY_MS)
@@ -402,6 +498,15 @@ static void NebSaveStep(AuGLEffects& re, auNebulaBake& b, GLuint img)
 	int pane = (int)(b.m_PaneSize * b.m_PaneSize * 4);
 	if(b.m_Raw.size() != 6 * pane)
 		b.m_Raw.resize(6 * pane);
+	if(AuGLSLShader::ExpGraphics())
+	{
+		if(!ExpNebSave(re, b, img, pane))
+		{
+			b.m_SaveFace = -1;
+			b.m_Raw = QByteArray();
+		}
+		return;
+	}
 	GLint oldTex = 0, oldPackBuffer = 0, oldAlign = 4, oldRowLength = 0;
 	re.glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &oldTex);
 	re.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &oldPackBuffer);
@@ -503,6 +608,7 @@ auNebula::~auNebula()
 {
 	NebForget(this, 0);
 	NebDropCube(m_img, 0);
+	delete m_ExpSky;
 }
 
 void AuGLSLHoldSource(bool hold);
@@ -745,6 +851,12 @@ void auNebula::DeleteDeviceObjects(AuOpenGLFunctions& GLf)
 	}
 	if(m_SkyBoxVAO.VAO())
 		m_SkyBoxVAO.DeleteGL();
+	if(m_ExpSky)
+	{
+		m_ExpSky->Release(GLf);
+		delete m_ExpSky;
+		m_ExpSky = 0;
+	}
 }
 
 void auNebula::CreateSkyBox(AuAtomRenderInfo& ari, const AuPoint& pos, unsigned int paneSize, bool mipMap)

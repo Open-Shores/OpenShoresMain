@@ -2,6 +2,10 @@
 
 #include "auvolclouds.h"
 #include "augleffects.h"
+#include "auexpatmo.h"
+#include "auexppost.h"
+#include "auexpprogram.h"
+#include "auexpsky.h"
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -244,6 +248,12 @@ void AuGLSLVolCloud::Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
 	GLint linked = 0;
 	m_GLf->glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
 	m_Linked = linked != 0;
+	if(m_Linked && AuGLSLShader::ExpGraphics())
+	{
+		GLuint expBlock = m_GLf->glGetUniformBlockIndex(m_Program, "ExpLightBlock");
+		if(expBlock != GL_INVALID_INDEX)
+			m_GLf->glUniformBlockBinding(m_Program, expBlock, 8);
+	}
 
 	m_GLf->glDetachShader(m_Program, vs.Id());
 	m_GLf->glDeleteShader(vs.Id());
@@ -1617,12 +1627,14 @@ void AuVolClouds::DrawScatter(const AuVolCloudWorld& w)
 	m_RE.glDepthMask(GL_FALSE);
 	DrawOcclusion();
 	AuPoint lutFrom = m_Overhead ? m_LightAt : m_Eye;
-	bool lut = !m_LutFailed && (w.ring ? m_RingLutOk && RingAltAt(w, m_Eye, lutFrom) > 0. :
+	bool airOff = !w.ring && AuGLSLShader::ExpGraphics() && AuExpAtmo::AirActive();
+	bool lut = !airOff && !m_LutFailed && (w.ring ? m_RingLutOk && RingAltAt(w, m_Eye, lutFrom) > 0. :
 			m_LutOk && lutFrom.Length() > w.surfRadius) && BuildAirLut(w);
 	m_RE.glBindFramebuffer(GL_FRAMEBUFFER, keep.Framebuffer());
 	m_RE.glViewport(m_ViewX, m_ViewY, m_ViewW, m_ViewH);
 	AuGLSLVolCloud& p = w.ring ? (lut ? *m_RingScatterLut : *m_RingScatter) : lut ? *m_ScatterLut : *m_Scatter;
 	p.Use();
+	p.Set1f("airOff", airOff ? 1.f : 0.f);
 	if(lut)
 	{
 		BindTexture(p, "texAirLut", 5, GL_TEXTURE_3D, m_TexLut);
@@ -1669,6 +1681,7 @@ int AuVolClouds::s_NebulaMode = -1;
 int AuVolClouds::s_NebulaQuality = 1;
 int AuVolClouds::s_WormholeMode = -1;
 int AuVolClouds::s_WormholeQuality = 1;
+bool AuVolClouds::s_Classic = false;
 bool AuVolClouds::s_WormholeViewerInside = false;
 
 AuPoint AuVolClouds::s_LightEye(0, 0, 0);
@@ -1695,6 +1708,16 @@ AuPoint AuVolClouds::LightEyeHere() const
 	return s_LightEyeOn ? s_LightEye : m_RE.EyeLocation();
 }
 
+void AuVolClouds::SetClassic(bool on)
+{
+	s_Classic = on;
+}
+
+bool AuVolClouds::Classic()
+{
+	return s_Classic;
+}
+
 int AuVolClouds::NebulaMode()
 {
 	return s_NebulaMode;
@@ -1702,7 +1725,7 @@ int AuVolClouds::NebulaMode()
 
 void AuVolClouds::SetNebulaMode(int mode)
 {
-	s_NebulaMode = mode == 1 ? 1 : 0;
+	s_NebulaMode = !s_Classic && mode == 1 ? 1 : 0;
 }
 
 int AuVolClouds::NebulaQuality()
@@ -1782,7 +1805,7 @@ int AuVolClouds::WormholeMode()
 
 void AuVolClouds::SetWormholeMode(int mode)
 {
-	s_WormholeMode = mode == 1 ? 1 : 0;
+	s_WormholeMode = !s_Classic && mode == 1 ? 1 : 0;
 }
 
 int AuVolClouds::WormholeQuality()
@@ -1925,7 +1948,13 @@ bool AuVolClouds::DrawWormhole(const AuVolWormhole& w, GLuint art, const AuMatri
 		p.Set1f("wInflow", w.inflow);
 		p.Set1f("pxScale", m_ViewH*.5f/m_TanHalf[1]);
 		p.Set1f("sizeFeet", w.scale[0]*.14f);
-		p.Set3f("sparkColor", w.spark[0], w.spark[1], w.spark[2]);
+		float sparkK = 1.f;
+		if(AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+		{
+			double px = e.z < 0. ? 6.*w.scale[0]/(-e.z)*projection[5]*m_ViewH*.5 : 0.;
+			sparkK = (float)MAX(MIN(1., px/80.), .08);
+		}
+		p.Set3f("sparkColor", w.spark[0]*sparkK, w.spark[1]*sparkK, w.spark[2]*sparkK);
 		m_RE.glDrawArrays(GL_POINTS, 0, quality >= 2 ? 1400 : quality == 1 ? 900 : 500);
 		m_RE.glDisable(GL_PROGRAM_POINT_SIZE);
 	}
@@ -1939,7 +1968,7 @@ int AuVolClouds::BeltMode()
 
 void AuVolClouds::SetBeltMode(int mode)
 {
-	s_BeltMode = mode == 1 ? 1 : 0;
+	s_BeltMode = !s_Classic && mode == 1 ? 1 : 0;
 }
 
 int AuVolClouds::AtmMode()
@@ -1949,7 +1978,7 @@ int AuVolClouds::AtmMode()
 
 void AuVolClouds::SetAtmMode(int mode)
 {
-	s_AtmMode = mode == 1 ? 1 : 0;
+	s_AtmMode = !s_Classic && mode == 1 ? 1 : 0;
 }
 
 int AuVolClouds::GiantMode()
@@ -1959,7 +1988,7 @@ int AuVolClouds::GiantMode()
 
 void AuVolClouds::SetGiantMode(int mode)
 {
-	s_GiantMode = mode == 1 ? 1 : 0;
+	s_GiantMode = !s_Classic && mode == 1 ? 1 : 0;
 }
 float AuVolClouds::s_LandPeak = 0.f;
 
@@ -1980,7 +2009,7 @@ int AuVolClouds::WaterMode()
 
 void AuVolClouds::SetWaterMode(int mode)
 {
-	s_WaterMode = mode == 1 || mode == 2 ? mode : 0;
+	s_WaterMode = !s_Classic && (mode == 1 || mode == 2) ? mode : 0;
 }
 
 GLuint AuVolClouds::RingProfile(quint32 id, float seed)
@@ -2178,6 +2207,16 @@ bool AuVolClouds::DrawRing(const AuVolRing& r, const AuMatrix4x4& projection, co
 	rock.Set3p("sunDir", sunDir);
 	rock.Set3f("sunColor", sun.m_ColorR, sun.m_ColorG, sun.m_ColorB);
 	rock.Set1f("ambient", r.ambient);
+	if(AuGLSLShader::ExpGraphics())
+	{
+		rock.Set3p("sunPos", model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ));
+		rock.Set1f("sunAtten", sun.m_Enabled ? sun.m_Attenuation : 0.f);
+		rock.Set1f("sunSize", sun.m_DiskRadius);
+		rock.Set1f("planetRadius", r.planetRadius);
+		rock.Set1f("lightCap", 1.2f);
+		rock.SetShadowBodiesLocal(model);
+		rock.SetMatrix("expLocalToEye", model);
+	}
 	{
 		double along = eye.x*sunDir.x + eye.y*sunDir.y + eye.z*sunDir.z;
 		double cx = eye.y*sunDir.z - eye.z*sunDir.y, cy = eye.z*sunDir.x - eye.x*sunDir.z,
@@ -2277,6 +2316,16 @@ bool AuVolClouds::DrawRing(const AuVolRing& r, const AuMatrix4x4& projection, co
 		d.Set3f("sunColor", sun.m_ColorR, sun.m_ColorG, sun.m_ColorB);
 		d.Set3f("dustColor", dust[r.kind][0], dust[r.kind][1], dust[r.kind][2]);
 		d.Set1f("ambient", r.ambient);
+		if(AuGLSLShader::ExpGraphics())
+		{
+			d.Set3p("sunPos", model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ));
+			d.Set1f("sunAtten", sun.m_Enabled ? sun.m_Attenuation : 0.f);
+			d.Set1f("sunSize", sun.m_DiskRadius);
+			d.Set1f("planetRadius", r.planetRadius);
+			d.Set1f("lightCap", 1.2f);
+			d.SetShadowBodiesLocal(model);
+			d.SetMatrix("expLocalToEye", model);
+		}
 		d.Set1f("inner", r.inner);
 		d.Set1f("outer", r.outer);
 		d.Set1f("thickness", r.thickness);
@@ -2286,6 +2335,8 @@ bool AuVolClouds::DrawRing(const AuVolRing& r, const AuMatrix4x4& projection, co
 		m_RE.glDrawArrays(GL_TRIANGLES, 0, 3);
 		m_RE.glEnable(GL_DEPTH_TEST);
 	}
+	if(ExpRingSheet(r, projection, model, profile, ringTime))
+		return true;
 	AuGLSLVolCloud& p = *m_Ring;
 	p.Use();
 	p.SetMatrix("p", projection);
@@ -2330,6 +2381,10 @@ bool AuVolClouds::DrawGiant(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix
 	p.Set3p("eyeLocal", model.UnProject(m_RE.EyeLocation()));
 	p.Set3f("airColor", g.air[0], g.air[1], g.air[2]);
 	p.Set1f("ambient", g.ambient);
+	bool expFrame = AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive();
+	p.Set1f("emitK", expFrame ? .25f : 1.f);
+	if(AuGLSLShader::ExpGraphics())
+		p.SetMatrix("expLocalToEye", model);
 	for(int i=0; i<3; i++)
 	{
 		const AuGLSun& sun = m_RE.Sun(i);
@@ -2342,8 +2397,10 @@ bool AuVolClouds::DrawGiant(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix
 	BindTexture(p, "tex", 0, GL_TEXTURE_2D, g.tex);
 	m_RE.glDisable(GL_BLEND);
 	sphere.SelectGL();
-	sphere.DrawGL();
-	if(m_GiantHalo && m_GiantHalo->Linked())
+	bool expBody = ExpGiantBody(g, sphere, projection, model);
+	if(!expBody)
+		sphere.DrawGL();
+	if(m_GiantHalo && m_GiantHalo->Linked() && !(expBody && g.expAir))
 	{
 		const AuGLSun& sun = m_RE.Sun(0);
 		AuPoint sunDir = model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ);
@@ -2353,9 +2410,15 @@ bool AuVolClouds::DrawGiant(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix
 		h.SetMatrix("pmv", projection*model);
 		h.Set1f("grow", 1.1f);
 		h.Set3p("eyeLocal", model.UnProject(m_RE.EyeLocation()));
-		h.Set3f("airColor", g.air[0], g.air[1], g.air[2]);
+		float desat = expFrame ? 1.f/6.f : 0.f;
+		float airL = .2126f*g.air[0] + .7152f*g.air[1] + .0722f*g.air[2];
+		float haloK = expFrame ? .35f : 1.f;
+		h.Set3f("airColor", (g.air[0] + (airL - g.air[0])*desat)*haloK, (g.air[1] + (airL - g.air[1])*desat)*haloK,
+				(g.air[2] + (airL - g.air[2])*desat)*haloK);
 		h.Set3p("sunDir", sunDir);
-		h.Set3f("sunTint", sun.m_ColorR, sun.m_ColorG, sun.m_ColorB);
+		float sunL = .2126f*sun.m_ColorR + .7152f*sun.m_ColorG + .0722f*sun.m_ColorB;
+		h.Set3f("sunTint", (sun.m_ColorR + (sunL - sun.m_ColorR)*desat)*haloK, (sun.m_ColorG + (sunL - sun.m_ColorG)*desat)*haloK,
+				(sun.m_ColorB + (sunL - sun.m_ColorB)*desat)*haloK);
 		h.Set1f("radius", g.seaRadius);
 		m_RE.glEnable(GL_BLEND);
 		m_RE.glBlendFunc(GL_ONE, GL_ONE);
@@ -2366,6 +2429,8 @@ bool AuVolClouds::DrawGiant(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix
 	sphere.DeselectGL();
 	return true;
 }
+
+void AuGLSLExpLightValues(float* v);
 
 bool AuVolClouds::DrawFarFade(GLuint texPlanet, const AuVolAtm& a, float airAmount, float ambient, float fade,
 		const AuMatrix4x4& projection, const AuMatrix4x4& model)
@@ -2390,6 +2455,17 @@ bool AuVolClouds::DrawFarFade(GLuint texPlanet, const AuVolAtm& a, float airAmou
 	p.Set1f("radius", a.seaRadius);
 	p.Set1f("fade", fade);
 	p.Set1i("tintOnly", 0);
+	if(AuGLSLShader::ExpGraphics())
+	{
+		float v[4];
+		AuGLSLExpLightValues(v);
+		AuPoint sunLoc = model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ);
+		double d2 = sunLoc.x*sunLoc.x + sunLoc.y*sunLoc.y + sunLoc.z*sunLoc.z;
+		float sunE = sun.m_Enabled && sun.m_Attenuation > 0.f && d2 > 0.
+				? (float)MIN(1./(sun.m_Attenuation*d2), 1.2) : 0.f;
+		p.Set4f("expLit", sunE, airAmount > 0.f ? 0.f : 1.f, v[3], 0.f);
+		p.Set3f("expSky", v[0], v[1], v[2]);
+	}
 	m_RE.glDisable(GL_DEPTH_TEST);
 	m_RE.glDisable(GL_CULL_FACE);
 	m_RE.glDepthMask(GL_FALSE);
@@ -2525,6 +2601,1173 @@ bool AuVolClouds::DrawAtmosphere(const AuVolAtm& a, const AuMatrix4x4& projectio
 		if(!scissorWas)
 			m_RE.glDisable(GL_SCISSOR_TEST);
 	}
+	return true;
+}
+
+bool AuVolClouds::DrawExpAtmosphere(const AuVolAtm& a, const AuExpAtmWorld& w, const AuMatrix4x4& projection,
+		const AuMatrix4x4& model, bool half)
+{
+	if(!Ready() || m_Failed || !AuExpAtmo::Ready(m_RE))
+		return false;
+	SetView(projection, model);
+	double eyeDist = m_Eye.Length();
+	AuGpuPassScope gpuPass(AuPerfTimers::GP_ExpAtmo);
+	bool held = m_HoldDepth && m_CaptureFull;
+	m_HoldDepth = false;
+	GLint viewport[4];
+	m_RE.glGetIntegerv(GL_VIEWPORT, viewport);
+	int rect[4] = { 0, 0, 0, 0 };
+	int seen = AtmosphereRect(AuExpAtmo::ProxyRadius(w, eyeDist, m_TanHalf[1], viewport[3]), viewport, rect);
+	if(seen == 0)
+		return true;
+	bool scissor = seen == 1;
+	if(!held && !Capture(projection, model, scissor ? rect : 0))
+		return false;
+	SetView(projection, model);
+	StateKeeper keep(m_RE);
+	if(!CopyScene(keep.Framebuffer(), scissor ? rect : 0))
+		return false;
+	AuExpAtmView v;
+	v.eye = m_Eye;
+	v.camF = m_CamF;
+	v.camR = m_CamR;
+	v.camU = m_CamU;
+	v.tanHalf[0] = m_TanHalf[0];
+	v.tanHalf[1] = m_TanHalf[1];
+	v.depthP[0] = m_DepthP[0];
+	v.depthP[1] = m_DepthP[1];
+	v.texDepth = m_TexDepth;
+	v.texScene = m_TexCopy;
+	v.viewH = m_ViewH;
+	v.viewW = m_ViewW;
+	v.viewX = m_ViewX;
+	v.viewY = m_ViewY;
+	v.scissor = scissor;
+	for(int i=0; i<4; i++)
+		v.rect[i] = rect[i];
+	m_RE.glDisable(GL_DEPTH_TEST);
+	m_RE.glDisable(GL_CULL_FACE);
+	m_RE.glDepthMask(GL_FALSE);
+	m_RE.glDisable(GL_BLEND);
+	GLboolean scissorWas = GL_FALSE;
+	GLint scissorBox[4] = { 0, 0, 0, 0 };
+	if(scissor)
+	{
+		scissorWas = m_RE.glIsEnabled(GL_SCISSOR_TEST);
+		m_RE.glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+		m_RE.glEnable(GL_SCISSOR_TEST);
+		m_RE.glScissor(rect[0], rect[1], rect[2], rect[3]);
+	}
+	bool drawn = AuExpAtmo::Draw(m_RE, w, v, model, half && eyeDist < a.atmRadius);
+	if(scissor)
+	{
+		m_RE.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+		if(!scissorWas)
+			m_RE.glDisable(GL_SCISSOR_TEST);
+	}
+	return drawn;
+}
+
+namespace
+{
+class ExpVolProgram : public AuGLSLVolCloud
+{
+public:
+	bool								m_Ok;
+	const char*							m_Vert;
+	const char*							m_Frag;
+	const char*							m_Out2;
+
+	ExpVolProgram(const char* vert, const char* frag, const char* out2) : AuGLSLVolCloud(vert, frag)
+	{
+		m_Ok = false;
+		m_Vert = vert;
+		m_Frag = frag;
+		m_Out2 = out2;
+	}
+
+	virtual void Build(AuOpenGLFunctions& GLf, const AuGLSLProgramOpt& opt)
+	{
+		AuGLSLProgram::Build(GLf, opt);
+		QString why;
+		GLuint vs = AuExpProgram::CompileShader(GLf, GL_VERTEX_SHADER, m_Vert, why);
+		GLuint fs = vs ? AuExpProgram::CompileShader(GLf, GL_FRAGMENT_SHADER, m_Frag, why) : 0;
+		if(!vs || !fs)
+		{
+			if(vs)
+				GLf.glDeleteShader(vs);
+			qWarning("ExpVolProgram::Build %s", why.toLatin1().constData());
+			return;
+		}
+		m_Program = GLf.glCreateProgram();
+		GLf.glAttachShader(m_Program, vs);
+		GLf.glAttachShader(m_Program, fs);
+		GLf.glBindAttribLocation(m_Program, 0, "position");
+		GLf.glBindAttribLocation(m_Program, 1, "texCoord");
+		GLf.glBindFragDataLocation(m_Program, 0, "fragColor");
+		if(m_Out2)
+			GLf.glBindFragDataLocation(m_Program, 1, m_Out2);
+		GLf.glLinkProgram(m_Program);
+		GLint linked = 0;
+		GLf.glGetProgramiv(m_Program, GL_LINK_STATUS, &linked);
+		GLf.glDetachShader(m_Program, vs);
+		GLf.glDetachShader(m_Program, fs);
+		GLf.glDeleteShader(vs);
+		GLf.glDeleteShader(fs);
+		m_Ok = linked != 0;
+		if(m_Ok)
+		{
+			GLuint expBlock = GLf.glGetUniformBlockIndex(m_Program, "ExpLightBlock");
+			if(expBlock != GL_INVALID_INDEX)
+				GLf.glUniformBlockBinding(m_Program, expBlock, 8);
+		}
+		if(!m_Ok)
+			qWarning("ExpVolProgram::Build %s link FAILED", m_Frag);
+	}
+};
+
+ExpVolProgram* ExpVolLoad(AuGLEffects& re, const char* vert, const char* frag, const char* out2 = 0)
+{
+	GLint program = 0;
+	re.glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+	ExpVolProgram* g = new ExpVolProgram(vert, frag, out2);
+	AuGLSLHoldSource(true);
+	g->Build(re, AuGLSLProgramOpt(re.MaxLights(), &re.GLSL()));
+	AuGLSLHoldSource(false);
+	re.glUseProgram(program);
+	return g->m_Ok ? g : 0;
+}
+
+struct ExpShell
+{
+	quint32								key;
+	GLuint								tex;
+	GLuint								fbo;
+	int									size;
+	int									face;
+	int									row;
+	int									used;
+	int									baked;
+	double								dist;
+	qint64								readyMs;
+	qint64								mixMs;
+	float								mix;
+	bool								leaving;
+	bool								idle;
+	GLuint								wxTex;
+	float								wxSP;
+	float								wxVP;
+
+	ExpShell()
+	{
+		idle = false;
+		wxTex = 0;
+		wxSP = wxVP = 0;
+		key = 0;
+		tex = fbo = 0;
+		size = face = row = used = baked = 0;
+		dist = 0;
+		readyMs = mixMs = 0;
+		mix = 0;
+		leaving = false;
+	}
+};
+
+ExpShell s_Shell[2];
+bool s_ShellBroken = false;
+
+void ExpShellFree(AuGLEffects& re, ExpShell& s)
+{
+	if(s.fbo)
+		re.glDeleteFramebuffers(1, &s.fbo);
+	if(s.tex)
+		re.glDeleteTextures(1, &s.tex);
+	s = ExpShell();
+}
+
+bool ExpShellCreate(AuGLEffects& re, ExpShell& s, int size, bool cloud = false)
+{
+	s.size = size;
+	GLint active = 0;
+	re.glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	re.glActiveTexture(GL_TEXTURE0 + 15);
+	re.glGenTextures(1, &s.tex);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, s.tex);
+	for(int f=0; f<6; f++)
+		re.glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, cloud ? GL_RG8 : GL_RGBA8, size, size, 0,
+				cloud ? GL_RG : GL_RGBA, GL_UNSIGNED_BYTE, 0);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, cloud ? GL_LINEAR : GL_LINEAR_MIPMAP_LINEAR);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+	if(!cloud)
+		re.glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	re.glActiveTexture(active);
+	GLint framebuffer = 0;
+	re.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+	re.glGenFramebuffers(1, &s.fbo);
+	re.glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+	re.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X, s.tex, 0);
+	bool ok = re.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	re.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	return ok;
+}
+
+ExpShell* ExpShellFor(AuGLEffects& re, quint32 key, double dist, int size)
+{
+	int frame = AuExpPost::FrameNo();
+	ExpShell* pick = 0;
+	for(int i=0; i<2; i++)
+		if(s_Shell[i].tex && s_Shell[i].key == key)
+			pick = &s_Shell[i];
+	if(pick)
+	{
+		if(size <= 0 || pick->size != size)
+			pick->leaving = true;
+		pick->used = frame;
+		pick->dist = dist;
+		return pick;
+	}
+	if(size <= 0 || s_ShellBroken)
+		return 0;
+	for(int i=0; i<2 && !pick; i++)
+		if(!s_Shell[i].tex || frame - s_Shell[i].used > 2)
+			pick = &s_Shell[i];
+	if(!pick)
+	{
+		ExpShell& o = s_Shell[0].dist > s_Shell[1].dist ? s_Shell[0] : s_Shell[1];
+		if(dist < o.dist*.5)
+			o.leaving = true;
+		return 0;
+	}
+	ExpShellFree(re, *pick);
+	if(!ExpShellCreate(re, *pick, size, true))
+	{
+		ExpShellFree(re, *pick);
+		s_ShellBroken = true;
+		return 0;
+	}
+	pick->key = key;
+	pick->used = frame;
+	pick->dist = dist;
+	pick->mixMs = QDateTime::currentMSecsSinceEpoch();
+	return pick;
+}
+}
+
+int AuVolClouds::ExpShellStep(const AuVolCloudWorld& w, quint32 worldKey, int shellSize, double dist)
+{
+	static ExpVolProgram* s_Bake = 0;
+	static bool s_BakeTried = false;
+	if(!worldKey || !w.texLogWx || !Ready())
+		return -1;
+	if(!s_BakeTried)
+	{
+		s_BakeTried = true;
+		s_Bake = ExpVolLoad(m_RE, "VolCloudQuad.v", "ExpCloudBake.f");
+	}
+	if(!s_Bake)
+		return -1;
+	ExpShell* shell = ExpShellFor(m_RE, worldKey, dist, shellSize);
+	if(!shell)
+		return -1;
+	qint64 now = QDateTime::currentMSecsSinceEpoch();
+	float dt = MAX(MIN(.1f, (float)(now - shell->mixMs)/1000.f), 0.f);
+	shell->mixMs = now;
+	float target = shell->readyMs && !shell->leaving ? 1.f : 0.f;
+	shell->mix = target > shell->mix ? MIN(target, shell->mix + dt) : MAX(shell->mix - dt, target);
+	if(shell->leaving && shell->mix <= 0.f)
+	{
+		ExpShellFree(m_RE, *shell);
+		return -1;
+	}
+	int frame = AuExpPost::FrameNo();
+	float drift = 1.f/1500.f;
+	if(shell->idle && (w.texLogWx != shell->wxTex || fabsf(w.offSP - shell->wxSP) > drift
+			|| fabsf(w.offVP - shell->wxVP) > drift))
+		shell->idle = false;
+	if(!shell->leaving && !shell->idle && !AuExpPost::Held() && shell->baked != frame
+			&& (!shell->readyMs || (frame & 1) == (int)(shell - s_Shell)))
+	{
+		AuGpuPassScope gpuBake(AuPerfTimers::GP_ExpCloudBake);
+		AuCpuDetailScope cpuBake(AuPerfTimers::CD_ExpShell);
+		shell->baked = frame;
+		if(shell->face == 0 && shell->row == 0)
+		{
+			shell->wxTex = w.texLogWx;
+			shell->wxSP = w.offSP;
+			shell->wxVP = w.offVP;
+		}
+		StateKeeper bakeKeep(m_RE);
+		GLboolean scissorWas = m_RE.glIsEnabled(GL_SCISSOR_TEST);
+		GLint scissorBox[4] = { 0, 0, 0, 0 };
+		m_RE.glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+		int size = shell->size;
+		int rows = MIN(size/16, size - shell->row);
+		m_RE.glBindFramebuffer(GL_FRAMEBUFFER, shell->fbo);
+		m_RE.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + shell->face,
+				shell->tex, 0);
+		m_RE.glViewport(0, 0, size, size);
+		m_RE.glEnable(GL_SCISSOR_TEST);
+		m_RE.glScissor(0, shell->row, size, rows);
+		m_RE.glDisable(GL_BLEND);
+		m_RE.glDisable(GL_DEPTH_TEST);
+		m_RE.glDisable(GL_CULL_FACE);
+		m_RE.glDepthMask(GL_FALSE);
+		AuGLSLVolCloud& b = *s_Bake;
+		b.Use();
+		SetCommon(b, w);
+		b.Set1i("face", shell->face);
+		b.Set1f("size", (float)size);
+		b.Set1f("texelFeet", (float)(PI/2./size*w.layerRadius));
+		m_RE.glBindVertexArray(m_EmptyVAO);
+		m_RE.glDrawArrays(GL_TRIANGLES, 0, 3);
+		shell->row += rows;
+		if(shell->row >= size)
+		{
+			shell->row = 0;
+			shell->face++;
+			if(shell->readyMs || shell->face >= 6)
+			{
+				m_RE.glActiveTexture(GL_TEXTURE0 + 15);
+				m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, shell->tex);
+				m_RE.glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+				if(!shell->readyMs)
+					m_RE.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+				m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+			}
+			if(shell->face >= 6)
+			{
+				shell->face = 0;
+				shell->idle = true;
+				if(!shell->readyMs)
+					shell->readyMs = now;
+			}
+		}
+		m_RE.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+		if(!scissorWas)
+			m_RE.glDisable(GL_SCISSOR_TEST);
+	}
+	return (int)(shell - s_Shell);
+}
+
+namespace
+{
+struct ExpSurfSlot
+{
+	ExpShell							alb;
+	GLuint								height;
+	int									phase;
+	qint64								startMs;
+
+	ExpSurfSlot()
+	{
+		height = 0;
+		phase = 0;
+		startMs = 0;
+	}
+};
+
+ExpSurfSlot s_Surf[2];
+bool s_SurfBroken = false;
+const AuExpSurf* s_SurfNow = 0;
+
+void ExpSurfFree(AuGLEffects& re, ExpSurfSlot& s)
+{
+	if(s.height)
+		re.glDeleteTextures(1, &s.height);
+	ExpShellFree(re, s.alb);
+	s.height = 0;
+	s.phase = 0;
+}
+
+bool ExpSurfCreate(AuGLEffects& re, ExpSurfSlot& s, int size)
+{
+	if(!ExpShellCreate(re, s.alb, size))
+		return false;
+	GLint active = 0;
+	re.glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	re.glActiveTexture(GL_TEXTURE0 + 15);
+	re.glGenTextures(1, &s.height);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, s.height);
+	for(int f=0; f<6; f++)
+		re.glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_R16F, size, size, 0, GL_RED, GL_HALF_FLOAT, 0);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	re.glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+	re.glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	re.glActiveTexture(active);
+	s.phase = 0;
+	return true;
+}
+
+ExpSurfSlot* ExpSurfFor(AuGLEffects& re, quint32 key, double dist, int size)
+{
+	int frame = AuExpPost::FrameNo();
+	ExpSurfSlot* pick = 0;
+	for(int i=0; i<2; i++)
+		if(s_Surf[i].alb.tex && s_Surf[i].alb.key == key)
+			pick = &s_Surf[i];
+	if(pick)
+	{
+		if(size <= 0 || pick->alb.size != size)
+			pick->alb.leaving = true;
+		pick->alb.used = frame;
+		pick->alb.dist = dist;
+		return pick;
+	}
+	if(size <= 0 || s_SurfBroken)
+		return 0;
+	for(int i=0; i<2 && !pick; i++)
+		if(!s_Surf[i].alb.tex || frame - s_Surf[i].alb.used > 2)
+			pick = &s_Surf[i];
+	if(!pick)
+	{
+		ExpSurfSlot& o = s_Surf[0].alb.dist > s_Surf[1].alb.dist ? s_Surf[0] : s_Surf[1];
+		if(dist < o.alb.dist*.5)
+			o.alb.leaving = true;
+		return 0;
+	}
+	ExpSurfFree(re, *pick);
+	if(!ExpSurfCreate(re, *pick, size))
+	{
+		ExpSurfFree(re, *pick);
+		s_SurfBroken = true;
+		return 0;
+	}
+	pick->alb.key = key;
+	pick->alb.used = frame;
+	pick->alb.dist = dist;
+	pick->alb.mixMs = QDateTime::currentMSecsSinceEpoch();
+	pick->startMs = pick->alb.mixMs;
+	qInfo("ExpSurfFor world %u size %d", key, size);
+	return pick;
+}
+}
+
+void AuVolClouds::ReleaseExpSurfaces(AuGLEffects& re)
+{
+	for(int i=0; i<2; i++)
+		if(s_Surf[i].alb.tex || s_Surf[i].height)
+			ExpSurfFree(re, s_Surf[i]);
+}
+
+void AuVolClouds::SetExpSurface(const AuExpSurf* sf)
+{
+	s_SurfNow = sf;
+}
+
+int AuVolClouds::ExpSurfStep(const AuExpSurf& sf, GLuint farTex, double dist)
+{
+	static ExpVolProgram* s_Height = 0;
+	static ExpVolProgram* s_Alb = 0;
+	static bool s_Tried = false;
+	if(!sf.key || !farTex)
+		return -1;
+	if(!s_Tried)
+	{
+		s_Tried = true;
+		s_Height = ExpVolLoad(m_RE, "VolCloudQuad.v", "ExpSurfHeight.f");
+		s_Alb = s_Height ? ExpVolLoad(m_RE, "VolCloudQuad.v", "ExpSurfAlb.f") : 0;
+	}
+	if(!s_Height || !s_Alb)
+		return -1;
+	ExpSurfSlot* slot = ExpSurfFor(m_RE, sf.key, dist, sf.size);
+	if(!slot)
+		return -1;
+	ExpShell& a = slot->alb;
+	qint64 now = QDateTime::currentMSecsSinceEpoch();
+	float dt = MAX(MIN(.1f, (float)(now - a.mixMs)/1000.f), 0.f);
+	a.mixMs = now;
+	float target = a.readyMs && !a.leaving ? 1.f : 0.f;
+	a.mix = target > a.mix ? MIN(target, a.mix + dt) : MAX(a.mix - dt, target);
+	if(a.leaving && a.mix <= 0.f)
+	{
+		ExpSurfFree(m_RE, *slot);
+		return -1;
+	}
+	int frame = AuExpPost::FrameNo();
+	if(slot->phase < 2 && !a.leaving && !AuExpPost::Held() && a.baked != frame)
+	{
+		AuGpuPassScope gpuBake(AuPerfTimers::GP_ExpGlobe);
+		AuCpuDetailScope cpuBake(AuPerfTimers::CD_ExpShell);
+		a.baked = frame;
+		StateKeeper bakeKeep(m_RE);
+		GLboolean scissorWas = m_RE.glIsEnabled(GL_SCISSOR_TEST);
+		GLint scissorBox[4] = { 0, 0, 0, 0 };
+		m_RE.glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+		int N = a.size, tiles = slot->phase == 0 ? 8 : 4, q = N/tiles;
+		m_RE.glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
+		m_RE.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + a.face,
+				slot->phase == 0 ? slot->height : a.tex, 0);
+		m_RE.glViewport(0, 0, N, N);
+		m_RE.glEnable(GL_SCISSOR_TEST);
+		m_RE.glScissor((a.row%tiles)*q, (a.row/tiles)*q, q, q);
+		m_RE.glDisable(GL_BLEND);
+		m_RE.glDisable(GL_DEPTH_TEST);
+		m_RE.glDisable(GL_CULL_FACE);
+		m_RE.glDepthMask(GL_FALSE);
+		AuGLSLVolCloud& p = slot->phase == 0 ? *s_Height : *s_Alb;
+		p.Use();
+		p.Set1i("face", a.face);
+		p.Set1f("size", (float)N);
+		if(slot->phase == 0)
+		{
+			p.Set4f("tgDomain", sf.domain[0], sf.domain[1], sf.domain[2], sf.domain[3]);
+			m_RE.glUniform1ui(p.Location("tgSeed"), sf.seed);
+			p.Set1i("tgStyle", sf.style);
+			p.Set1f("tgGain", sf.gain);
+			p.Set3f("tgSea", sf.sea[0], sf.sea[1], sf.sea[2]);
+			p.Set1f("reliefK", sf.reliefK);
+		}
+		else
+		{
+			GLint farW = 1024;
+			m_RE.glActiveTexture(GL_TEXTURE0);
+			m_RE.glBindTexture(GL_TEXTURE_2D, farTex);
+			m_RE.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &farW);
+			BindTexture(p, "texFar", 0, GL_TEXTURE_2D, farTex);
+			BindTexture(p, "texHeight", 15, GL_TEXTURE_CUBE_MAP, slot->height);
+			p.Set1f("farStep", (float)(2.*PI/MAX(16, farW)));
+			p.Set1i("hasWater", sf.water ? 1 : 0);
+			p.Set1i("iceWorld", sf.frigid ? 1 : 0);
+		}
+		p.Set1i("craterOn", sf.airless ? 1 : 0);
+		p.Set1f("seedC", sf.seedC);
+		m_RE.glBindVertexArray(m_EmptyVAO);
+		m_RE.glDrawArrays(GL_TRIANGLES, 0, 3);
+		if(++a.row >= tiles*tiles)
+		{
+			a.row = 0;
+			if(++a.face >= 6)
+			{
+				a.face = 0;
+				m_RE.glActiveTexture(GL_TEXTURE0 + 15);
+				m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, slot->phase == 0 ? slot->height : a.tex);
+				m_RE.glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+				m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+				if(++slot->phase >= 2)
+				{
+					a.readyMs = now;
+					qInfo("AuVolClouds::ExpSurfStep world %u %lld ms", sf.key, (long long)(now - slot->startMs));
+				}
+			}
+		}
+		m_RE.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+		if(!scissorWas)
+			m_RE.glDisable(GL_SCISSOR_TEST);
+	}
+	return (int)(slot - s_Surf);
+}
+
+void AuVolClouds::WarmExpShell(const AuVolCloudWorld& w, quint32 worldKey, int shellSize, double dist, GLuint farTex)
+{
+	if(!AuExpPost::FrameActive())
+		return;
+	ExpShellStep(w, worldKey, shellSize, dist);
+	if(s_SurfNow && farTex)
+		ExpSurfStep(*s_SurfNow, farTex, dist);
+}
+
+static void ExpOrbitSuns(AuGLEffects& re, AuGLSLVolCloud& p, const AuMatrix4x4& model)
+{
+	float pos[12], flux[12];
+	int n = 0;
+	for(int i=0; i<MAX_SUNS && n<3; i++)
+	{
+		const AuGLSun& sun = re.Sun(i);
+		if(!sun.m_Enabled || !(sun.m_Attenuation > 0.))
+			continue;
+		if(sun.m_LocX == 0. && sun.m_LocY == 0. && sun.m_LocZ == 0.)
+			continue;
+		AuPoint q = model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ);
+		pos[4*n] = (float)q.x;
+		pos[4*n + 1] = (float)q.y;
+		pos[4*n + 2] = (float)q.z;
+		pos[4*n + 3] = sun.m_DiskRadius;
+		flux[4*n] = sun.m_ColorR;
+		flux[4*n + 1] = sun.m_ColorG;
+		flux[4*n + 2] = sun.m_ColorB;
+		flux[4*n + 3] = sun.m_Attenuation;
+		n++;
+	}
+	p.Set1i("orbitCount", n);
+	if(n)
+	{
+		re.glUniform4fv(p.Location("orbitSun[0]"), n, pos);
+		re.glUniform4fv(p.Location("orbitFlux[0]"), n, flux);
+	}
+}
+
+bool AuVolClouds::DrawExpGlobe(const AuVolCloudWorld& w, AuGLVAO& sphere, const AuMatrix4x4& projection,
+		const AuMatrix4x4& model, quint32 worldKey, int shellSize, int equatorDivisions, GLuint planetTexture, float atmR,
+		float atmG, float atmB, float atmA, float ambient, bool lava, float fade, bool overlay, const AuExpAtmWorld* air)
+{
+	static ExpVolProgram* s_Globe = 0;
+	static bool s_Tried = false;
+	if(!AuExpPost::FrameActive())
+		return false;
+	if(!s_Tried)
+	{
+		s_Tried = true;
+		s_Globe = ExpVolLoad(m_RE, "ExpGlobe.v", "ExpGlobe.f");
+	}
+	if(!s_Globe)
+		return false;
+	int surfSlot = s_SurfNow ? ExpSurfStep(*s_SurfNow, planetTexture, m_Eye.Length()) : -1;
+	int slot = ExpShellStep(w, worldKey, shellSize, m_Eye.Length());
+	ExpShell* shell = slot >= 0 ? &s_Shell[slot] : 0;
+	float shellMix = shell ? shell->mix : 0.f;
+	float topR = 1.f;
+	GLuint trans = air ? AuExpAtmo::Transmittance(m_RE, *air, topR) : 0;
+	AuGpuPassScope gpuPass(AuPerfTimers::GP_ExpGlobe);
+	StateKeeper keep(m_RE);
+	GLint viewport[4] = { 0, 0, 1, 1 };
+	m_RE.glGetIntegerv(GL_VIEWPORT, viewport);
+	AuGLSLVolCloud& p = *s_Globe;
+	p.Use();
+	SetCommon(p, w);
+	p.SetMatrix("pmv", projection*model);
+	p.Set1f("surfRadius", w.surfRadius);
+	p.Set1f("proxyScale", equatorDivisions >= 5 ? (float)(1.002/cos(2.*PI/equatorDivisions)) : 2.2f);
+	p.SetShadowBodiesLocal(model);
+	float envLod = 0.f;
+	GLuint env = AuExpSky::CurrentCube(envLod);
+	BindTexture(p, "texEnv", 13, GL_TEXTURE_CUBE_MAP, env);
+	p.Set1i("envOn", env ? 1 : 0);
+	p.Set1f("envLod", envLod);
+	GLuint adapt = AuExpPost::AdaptTexture();
+	BindTexture(p, "adapt", 14, GL_TEXTURE_2D, adapt);
+	p.Set1i("autoExp", adapt ? 1 : 0);
+	p.Set2f("evRange", AuExpPost::EvMin(), AuExpPost::EvMax());
+	p.Set1f("skyCap", 3.03f);
+	p.SetMatrix("expLocalToEye", model);
+	p.Set4f("atmosphereColor", atmR, atmG, atmB, atmA);
+	BindTexture(p, "texPlanet", 0, GL_TEXTURE_2D, planetTexture);
+	p.Set4f("cloudColor", w.cloudColor[0], w.cloudColor[1], w.cloudColor[2], 1.f);
+	p.Set1f("ambient", ambient);
+	ExpOrbitSuns(m_RE, p, model);
+	p.Set3f("sunsetColor", 1.f, .55f, .3f);
+	p.Set3p("eyePos", m_Eye);
+	p.Set1i("labLava", lava ? 1 : 0);
+	SetRingShadow(p, w);
+	p.Set1f("atmFar", 1.f);
+	p.Set1f("farFade", fade);
+	p.Set1i("farOverlay", overlay ? 1 : 0);
+	p.Set2f("depthP", m_DepthP[0], m_DepthP[1]);
+	BindTexture(p, "texDepth", 9, GL_TEXTURE_2D, overlay ? m_TexDepth : m_TexBlue);
+	p.Set1i("flashCount", w.flashCount);
+	m_RE.glUniform4fv(p.Location("flashP[0]"), 8, w.flash);
+	p.Set1f("flashRadius", .0035f);
+	p.Set1f("edgePix", 2.f*m_TanHalf[1]/(float)(viewport[3] > 0 ? viewport[3] : 1));
+	BindTexture(p, "texShell", 15, GL_TEXTURE_CUBE_MAP, shellMix > 0.f ? shell->tex : 0);
+	p.Set1f("shellMix", shellMix);
+	p.Set1f("shellTexel", (float)(PI/2./(shell ? shell->size : 1024)));
+	p.Set1f("shellVs", MAX(w.liftFeet, 3000.f)/MAX(w.surfRadius, 1.f));
+	p.Set1f("pixAng", 2.f*m_TanHalf[1]/(float)(viewport[3] > 0 ? viewport[3] : 1));
+	p.Set1f("cloudR", w.layerRadius + .5f*w.liftFeet);
+	p.Set1f("shellLook", 1.f);
+	const ExpSurfSlot* surf = surfSlot >= 0 ? &s_Surf[surfSlot] : 0;
+	float surfMix = surf ? surf->alb.mix : 0.f;
+	BindTexture(p, "texSurfAlb", 6, GL_TEXTURE_CUBE_MAP, surfMix > 0.f ? surf->alb.tex : 0);
+	BindTexture(p, "texSurfHeight", 7, GL_TEXTURE_CUBE_MAP, surfMix > 0.f ? surf->height : 0);
+	p.Set1f("surfMix", surfMix);
+	p.Set1f("surfTexel", (float)(PI/2./(surf ? surf->alb.size : 1024)));
+	p.Set1f("reliefK", s_SurfNow ? s_SurfNow->reliefK : 0.f);
+	p.Set1i("gameAtm", air ? 0 : 1);
+	p.Set1i("hasAtm", trans ? 1 : 0);
+	p.Set1f("atmTop", topR);
+	BindTexture(p, "texTrans", 8, GL_TEXTURE_2D, trans ? trans : m_TexBlue);
+	p.Set1f("lunar", atmA > 0.f ? 0.f : 1.f);
+	p.Set1f("lightCap", 1.2f);
+	m_RE.glEnable(GL_BLEND);
+	m_RE.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	if(overlay)
+	{
+		m_RE.glDisable(GL_DEPTH_TEST);
+		m_RE.glDepthMask(GL_FALSE);
+	}
+	sphere.DrawGL();
+	m_RE.glActiveTexture(GL_TEXTURE0 + 15);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 6);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 7);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	return true;
+}
+
+namespace
+{
+struct ExpRingTex
+{
+	GLuint								a;
+	GLuint								b;
+	int									kind;
+};
+
+QHash<quint32, ExpRingTex> s_RingTex;
+GLuint s_RingNoise = 0;
+bool s_RingFailed = false;
+
+float ExpRingGapA(float seed)
+{
+	return .22f + fmodf(seed*7.31f, 1.f)*.2f;
+}
+
+GLuint ExpRingNoiseTex(AuGLEffects& re)
+{
+	if(s_RingNoise)
+		return s_RingNoise;
+	int n = 256;
+	QVector<unsigned char> px(n*n*4);
+	QVector<float> acc(n*n*4, 0.f);
+	quint32 st = 0x9e3779b9u;
+	for(int c=0; c<4; c++)
+	{
+		float amp = 1.f, sum = 0.f;
+		for(int period=8; period<=128; period*=2)
+		{
+			QVector<float> g(period*period);
+			for(int k=0; k<g.size(); k++)
+			{
+				st ^= st << 13;
+				st ^= st >> 17;
+				st ^= st << 5;
+				g[k] = (float)(st & 0xffffff)/(float)0x1000000;
+			}
+			float cell = (float)n/period;
+			for(int y=0; y<n; y++)
+				for(int x=0; x<n; x++)
+				{
+					float fx = x/cell, fy = y/cell;
+					int ix = (int)fx, iy = (int)fy;
+					float tx = fx - ix, ty = fy - iy;
+					tx = tx*tx*(3.f - 2.f*tx);
+					ty = ty*ty*(3.f - 2.f*ty);
+					int x0 = ix%period, x1 = (ix + 1)%period, y0 = iy%period, y1 = (iy + 1)%period;
+					float a = g[y0*period + x0] + (g[y0*period + x1] - g[y0*period + x0])*tx;
+					float b = g[y1*period + x0] + (g[y1*period + x1] - g[y1*period + x0])*tx;
+					acc[(y*n + x)*4 + c] += (a + (b - a)*ty)*amp;
+				}
+			sum += amp;
+			amp *= .55f;
+		}
+		for(int k=0; k<n*n; k++)
+			px[k*4 + c] = (unsigned char)MAX(MIN(255, (int)lroundf((acc[k*4 + c]/sum - .5f)*1.6f*255.f + 127.5f)), 0);
+	}
+	GLint active = 0, bound = 0;
+	re.glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	re.glActiveTexture(GL_TEXTURE0 + 7);
+	re.glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	re.glGenTextures(1, &s_RingNoise);
+	re.glBindTexture(GL_TEXTURE_2D, s_RingNoise);
+	re.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.constData());
+	re.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	re.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	re.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	re.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	re.glGenerateMipmap(GL_TEXTURE_2D);
+	re.glBindTexture(GL_TEXTURE_2D, bound);
+	re.glActiveTexture(active);
+	return s_RingNoise;
+}
+
+void ExpSkyLight(AuGLEffects& re, AuGLSLVolCloud& p)
+{
+	float envLod = 0.f;
+	GLuint env = AuExpSky::CurrentCube(envLod);
+	re.glActiveTexture(GL_TEXTURE0 + 13);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, env);
+	p.Set1i("texEnv", 13);
+	p.Set1i("envOn", env ? 1 : 0);
+	p.Set1f("envLod", envLod);
+	GLuint adapt = AuExpPost::AdaptTexture();
+	re.glActiveTexture(GL_TEXTURE0 + 14);
+	re.glBindTexture(GL_TEXTURE_2D, adapt);
+	p.Set1i("adapt", 14);
+	p.Set1i("autoExp", adapt ? 1 : 0);
+	p.Set2f("evRange", AuExpPost::EvMin(), AuExpPost::EvMax());
+	p.Set1f("skyCap", 3.03f);
+	p.Set1f("lightCap", 1.2f);
+}
+}
+
+bool AuVolClouds::ExpRingBake(quint32 id, float seed, int kind, GLuint profile)
+{
+	static ExpVolProgram* s_Bake = 0;
+	static bool s_Tried = false;
+	if(s_RingTex.contains(id))
+		return true;
+	if(s_RingFailed || !profile)
+		return false;
+	AuGpuPassScope gpuPass(AuPerfTimers::GP_ExpRing);
+	AuCpuDetailScope cpuBake(AuPerfTimers::CD_ExpRingBake);
+	if(!s_Tried)
+	{
+		s_Tried = true;
+		s_Bake = ExpVolLoad(m_RE, "VolCloudQuad.v", "ExpRingBake.f", "fragTrans");
+	}
+	if(!s_Bake)
+	{
+		s_RingFailed = true;
+		return false;
+	}
+	if(s_RingTex.size() >= 16)
+	{
+		for(QHash<quint32, ExpRingTex>::const_iterator ti = s_RingTex.cbegin(); ti != s_RingTex.cend(); ti++)
+		{
+			GLuint tex[2] = { ti->a, ti->b };
+			m_RE.glDeleteTextures(2, tex);
+		}
+		s_RingTex.clear();
+	}
+	GLint maxSize = 4096;
+	m_RE.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
+	int N = MIN(16384, (int)maxSize);
+	StateKeeper keep(m_RE);
+	GLboolean scissorWas = m_RE.glIsEnabled(GL_SCISSOR_TEST);
+	GLuint tex[2] = { 0, 0 };
+	m_RE.glActiveTexture(GL_TEXTURE0 + 5);
+	m_RE.glGenTextures(2, tex);
+	for(int i=0; i<2; i++)
+	{
+		m_RE.glBindTexture(GL_TEXTURE_2D, tex[i]);
+		m_RE.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, N, 1, 0, GL_RGBA, GL_HALF_FLOAT, 0);
+		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	}
+	m_RE.glBindTexture(GL_TEXTURE_2D, 0);
+	GLuint fbo = 0;
+	m_RE.glGenFramebuffers(1, &fbo);
+	m_RE.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	m_RE.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+	m_RE.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex[1], 0);
+	GLenum buffers[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+	m_RE.glDrawBuffers(2, buffers);
+	if(m_RE.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+	{
+		m_RE.glBindFramebuffer(GL_FRAMEBUFFER, keep.Framebuffer());
+		m_RE.glDeleteFramebuffers(1, &fbo);
+		m_RE.glDeleteTextures(2, tex);
+		s_RingFailed = true;
+		qWarning("AuVolClouds::ExpRingBake target incomplete");
+		return false;
+	}
+	bool rich = kind != 2;
+	float gapA = ExpRingGapA(seed);
+	AuGLSLVolCloud& b = *s_Bake;
+	b.Use();
+	BindTexture(b, "texProfile", 3, GL_TEXTURE_2D, profile);
+	b.Set1f("seed", seed);
+	b.Set1i("ringKind", kind);
+	b.Set2f("gaps", gapA, .58f + fmodf(seed*13.7f, 1.f)*.25f);
+	b.Set4f("thinGaps", .13f + seed*.1f, .36f + seed*.08f, .71f + seed*.09f, .9f - seed*.06f);
+	b.Set4f("ringZone", gapA, rich ? 1.f : 0.f, seed, rich ? 1.f : 0.f);
+	b.Set1i("ringColor", 1);
+	b.Set1i("cassiniOn", 1);
+	b.Set1f("ringTau", 3.f);
+	b.Set1f("bakeW", (float)N);
+	m_RE.glDisable(GL_DEPTH_TEST);
+	m_RE.glDepthMask(GL_FALSE);
+	m_RE.glDisable(GL_BLEND);
+	m_RE.glDisable(GL_CULL_FACE);
+	m_RE.glDisable(GL_SCISSOR_TEST);
+	m_RE.glViewport(0, 0, N, 1);
+	m_RE.glBindVertexArray(m_EmptyVAO);
+	m_RE.glDrawArrays(GL_TRIANGLES, 0, 3);
+	m_RE.glBindFramebuffer(GL_FRAMEBUFFER, keep.Framebuffer());
+	m_RE.glDeleteFramebuffers(1, &fbo);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 5);
+	for(int i=0; i<2; i++)
+	{
+		m_RE.glBindTexture(GL_TEXTURE_2D, tex[i]);
+		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		m_RE.glGenerateMipmap(GL_TEXTURE_2D);
+	}
+	m_RE.glBindTexture(GL_TEXTURE_2D, 0);
+	if(scissorWas)
+		m_RE.glEnable(GL_SCISSOR_TEST);
+	ExpRingTex t;
+	t.a = tex[0];
+	t.b = tex[1];
+	t.kind = kind;
+	s_RingTex.insert(id, t);
+	return true;
+}
+
+bool AuVolClouds::ExpRingSheet(const AuVolRing& r, const AuMatrix4x4& projection, const AuMatrix4x4& model, GLuint profile,
+		float ringTime)
+{
+	static ExpVolProgram* s_Sheet = 0;
+	static bool s_Tried = false;
+	if(!AuExpPost::FrameActive())
+		return false;
+	if(!s_Tried)
+	{
+		s_Tried = true;
+		s_Sheet = ExpVolLoad(m_RE, "RingPlus.v", "ExpRing.f");
+	}
+	if(!s_Sheet || !ExpRingBake(r.id, r.seed, r.kind, profile))
+		return false;
+	AuGpuPassScope gpuPass(AuPerfTimers::GP_ExpRing);
+	const ExpRingTex t = s_RingTex.value(r.id);
+	GLuint noise = ExpRingNoiseTex(m_RE);
+	GLint viewport[4] = { 0, 0, 1, 1 };
+	m_RE.glGetIntegerv(GL_VIEWPORT, viewport);
+	AuGLSLVolCloud& p = *s_Sheet;
+	p.Use();
+	p.SetMatrix("p", projection);
+	p.SetMatrix("mv", model);
+	p.Set1f("inner", r.inner);
+	p.Set1f("outer", r.outer);
+	p.Set1f("planetRadius", r.planetRadius);
+	p.Set1f("seed", r.seed);
+	p.Set1f("ringTime", ringTime);
+	p.Set1i("ringKind", r.kind);
+	p.Set1i("ringEvent", r.event);
+	p.Set3p("eyeLocal", model.UnProject(m_RE.EyeLocation()));
+	p.Set3f("airColor", r.air[0], r.air[1], r.air[2]);
+	p.Set1f("ambient", r.ambient);
+	p.Set3f("planetAlb", .45f, .43f, .4f);
+	p.Set1f("airK", MAX(MIN(1.f, r.airDensity), 0.f));
+	p.Set1f("pixAng", 2.f*m_TanHalf[1]/(float)(viewport[3] > 0 ? viewport[3] : 1));
+	p.Set1f("sparkOn", r.kind == 1 ? 1.f : 0.f);
+	ExpOrbitSuns(m_RE, p, model);
+	p.Set1i("depthPass", 0);
+	p.SetShadowBodiesLocal(model);
+	p.SetMatrix("expLocalToEye", model);
+	ExpSkyLight(m_RE, p);
+	BindTexture(p, "texRingA", 5, GL_TEXTURE_2D, t.a);
+	BindTexture(p, "texRingB", 6, GL_TEXTURE_2D, t.b);
+	BindTexture(p, "texRingN", 7, GL_TEXTURE_2D, noise);
+	m_RE.glEnable(GL_DEPTH_TEST);
+	m_RE.glDepthMask(GL_FALSE);
+	m_RE.glDisable(GL_CULL_FACE);
+	m_RE.glEnable(GL_BLEND);
+	m_RE.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	m_RE.glBindVertexArray(m_EmptyVAO);
+	m_RE.glDrawArrays(GL_TRIANGLE_STRIP, 0, 1442);
+	m_RE.glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	m_RE.glDepthMask(GL_TRUE);
+	GLboolean offsetWas = m_RE.glIsEnabled(GL_POLYGON_OFFSET_FILL);
+	GLfloat offsetF = 0.f, offsetU = 0.f;
+	m_RE.glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &offsetF);
+	m_RE.glGetFloatv(GL_POLYGON_OFFSET_UNITS, &offsetU);
+	m_RE.glEnable(GL_POLYGON_OFFSET_FILL);
+	m_RE.glPolygonOffset(2.f, 8.f);
+	p.Set1i("depthPass", 1);
+	m_RE.glDrawArrays(GL_TRIANGLE_STRIP, 0, 1442);
+	p.Set1i("depthPass", 0);
+	m_RE.glPolygonOffset(offsetF, offsetU);
+	if(!offsetWas)
+		m_RE.glDisable(GL_POLYGON_OFFSET_FILL);
+	m_RE.glDepthMask(GL_FALSE);
+	m_RE.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	m_RE.glBindVertexArray(0);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 13);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	return true;
+}
+
+static ExpShell s_GiantBake;
+static bool s_GiantBakeBroken = false;
+
+bool AuVolClouds::ExpGiantBody(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix4x4& projection,
+		const AuMatrix4x4& model)
+{
+	static ExpVolProgram* s_Giant = 0;
+	static bool s_Tried = false;
+	static ExpVolProgram* s_Bake = 0;
+	static bool s_BakeTried = false;
+	if(!g.expBody || !AuExpPost::FrameActive())
+		return false;
+	AuPoint eye = model.UnProject(m_RE.EyeLocation());
+	if(eye.Length() < g.seaRadius + MAX(g.topHeight, 0.f))
+		return false;
+	if(!s_Tried)
+	{
+		s_Tried = true;
+		s_Giant = ExpVolLoad(m_RE, "ExpGiant.v", "ExpGiant.f");
+	}
+	if(!s_Giant)
+		return false;
+	AuGpuPassScope gpuPass(AuPerfTimers::GP_ExpGiant);
+	SetView(projection, model);
+	GLint viewport[4] = { 0, 0, 1, 1 };
+	m_RE.glGetIntegerv(GL_VIEWPORT, viewport);
+	float topR = 1.f;
+	GLuint trans = g.expAir ? AuExpAtmo::Transmittance(m_RE, *g.expAir, topR) : 0;
+	const AuGLSun& sun0 = m_RE.Sun(0);
+	AuPoint sunDir = model.UnProject(sun0.m_LocX, sun0.m_LocY, sun0.m_LocZ);
+	sunDir.Unit();
+	float spin = (float)(QDateTime::currentMSecsSinceEpoch() % 86400000)/1000.f;
+	int frame = AuExpPost::FrameNo();
+	float screenR = (float)(g.seaRadius/MAX(eye.Length(), 1.)/MAX(m_TanHalf[1], .000001f)*viewport[3]*.5);
+	bool bakeOn = false;
+	ExpShell& gb = s_GiantBake;
+	if(screenR > 120.f && g.key && !s_GiantBakeBroken)
+	{
+		if(gb.key != g.key && (!gb.tex || frame - gb.used > 2 || screenR > gb.dist*1.5))
+		{
+			gb.key = g.key;
+			gb.face = gb.row = 0;
+			gb.readyMs = 0;
+		}
+		if(gb.key == g.key)
+		{
+			gb.used = frame;
+			gb.dist = screenR;
+			if(!s_BakeTried)
+			{
+				s_BakeTried = true;
+				s_Bake = ExpVolLoad(m_RE, "VolCloudQuad.v", "ExpGiantBake.f");
+			}
+			if(!s_Bake)
+				s_GiantBakeBroken = true;
+			else if(!gb.tex)
+			{
+				quint32 key = gb.key;
+				if(!ExpShellCreate(m_RE, gb, 1024))
+				{
+					ExpShellFree(m_RE, gb);
+					s_GiantBakeBroken = true;
+				}
+				gb.key = key;
+				gb.used = frame;
+				gb.dist = screenR;
+			}
+			if(gb.tex && !AuExpPost::Held() && gb.baked != frame && (!gb.readyMs || (frame & 7) == 0))
+			{
+				AuCpuDetailScope cpuBake(AuPerfTimers::CD_ExpShell);
+				gb.baked = frame;
+				StateKeeper bakeKeep(m_RE);
+				GLboolean scissorWas = m_RE.glIsEnabled(GL_SCISSOR_TEST);
+				GLint scissorBox[4] = { 0, 0, 0, 0 };
+				m_RE.glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+				int N = gb.size, q = N/4;
+				m_RE.glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo);
+				m_RE.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + gb.face,
+						gb.tex, 0);
+				m_RE.glViewport(0, 0, N, N);
+				m_RE.glEnable(GL_SCISSOR_TEST);
+				m_RE.glScissor((gb.row & 3)*q, (gb.row >> 2)*q, q, q);
+				m_RE.glDisable(GL_BLEND);
+				m_RE.glDisable(GL_DEPTH_TEST);
+				m_RE.glDisable(GL_CULL_FACE);
+				m_RE.glDepthMask(GL_FALSE);
+				AuGLSLVolCloud& b = *s_Bake;
+				b.Use();
+				BindTexture(b, "tex", 0, GL_TEXTURE_2D, g.tex);
+				b.Set2f("tileRange", g.tile[0], g.tile[1]);
+				b.Set1i("tileFlip", g.flip ? 1 : 0);
+				b.Set1i("family", g.family);
+				b.Set1f("seed", g.seed);
+				b.Set1f("spinTime", spin);
+				b.Set1i("face", gb.face);
+				b.Set1f("size", (float)N);
+				b.Set1f("texel", 2.6f/N);
+				b.Set3p("bakeSunL", sunDir);
+				m_RE.glBindVertexArray(m_EmptyVAO);
+				m_RE.glDrawArrays(GL_TRIANGLES, 0, 3);
+				if(++gb.row >= 16)
+				{
+					gb.row = 0;
+					m_RE.glActiveTexture(GL_TEXTURE0 + 15);
+					m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, gb.tex);
+					m_RE.glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+					m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+					if(++gb.face >= 6)
+					{
+						gb.face = 0;
+						if(!gb.readyMs)
+							gb.readyMs = QDateTime::currentMSecsSinceEpoch();
+					}
+				}
+				m_RE.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+				if(!scissorWas)
+					m_RE.glDisable(GL_SCISSOR_TEST);
+			}
+			bakeOn = gb.readyMs != 0;
+		}
+	}
+	double proxy = 1.2;
+	if(g.meshLon >= 4 && g.meshLat >= 2)
+	{
+		double dl = 2.*PI/g.meshLon, dt = PI/g.meshLat;
+		proxy = 1.002/cos(sqrt(dl*dl + dt*dt)*.5);
+	}
+	AuGLSLVolCloud& p = *s_Giant;
+	p.Use();
+	p.SetMatrix("pmv", projection*model);
+	p.Set1f("R", g.seaRadius);
+	p.Set1f("proxyScale", (float)proxy);
+	p.Set3p("eyeL", eye);
+	p.Set1f("edgePix", 2.f*m_TanHalf[1]/(float)(viewport[3] > 0 ? viewport[3] : 1));
+	for(int i=0; i<3; i++)
+	{
+		const AuGLSun& sun = m_RE.Sun(i);
+		QByteArray index = QByteArray::number(i);
+		p.Set3p("sunPos[" + index + "]", model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ));
+		p.Set3f("sunCol[" + index + "]", sun.m_ColorR, sun.m_ColorG, sun.m_ColorB);
+		p.Set1f("sunAtten[" + index + "]", sun.m_Enabled ? sun.m_Attenuation : 0.f);
+		p.Set1f("sunSize[" + index + "]", sun.m_DiskRadius);
+	}
+	p.SetShadowBodiesLocal(model);
+	p.SetMatrix("expLocalToEye", model);
+	ExpSkyLight(m_RE, p);
+	float gapA = ExpRingGapA(g.ringSeed);
+	if(g.ringId && s_RingTex.contains(g.ringId))
+	{
+		const ExpRingTex t = s_RingTex.value(g.ringId);
+		BindTexture(p, "texRingP", 3, GL_TEXTURE_2D, t.a);
+		p.Set4f("ringZone", gapA, 2.f, 0.f, 0.f);
+		p.Set1f("ringTauK", 1.6f);
+		if(t.kind == 1)
+			p.Set3f("ringAlb", .62f, .6f, .57f);
+		else
+			p.Set3f("ringAlb", .36f, .33f, .3f);
+	}
+	else
+	{
+		BindTexture(p, "texRingP", 3, GL_TEXTURE_2D, g.ringId ? RingProfile(g.ringId, g.ringSeed) : m_TexBlue);
+		p.Set4f("ringZone", gapA, 0.f, g.ringSeed, 0.f);
+		p.Set1f("ringTauK", 3.f);
+		p.Set3f("ringAlb", .36f, .33f, .3f);
+	}
+	p.Set2f("ringR", g.ringId ? g.ringInner : 0.f, g.ringId ? g.ringOuter : 0.f);
+	p.Set2f("shineR", g.ringId ? g.ringInner : 0.f, g.ringId ? g.ringOuter : 0.f);
+	BindTexture(p, "texGNoise", 12, GL_TEXTURE_3D, m_TexNoise);
+	BindTexture(p, "tex", 0, GL_TEXTURE_2D, g.tex);
+	p.Set2f("tileRange", g.tile[0], g.tile[1]);
+	p.Set1i("tileFlip", g.flip ? 1 : 0);
+	p.Set1i("family", g.family);
+	p.Set1f("seed", g.seed);
+	p.Set1f("spinTime", spin);
+	p.Set3f("airColor", g.air[0], g.air[1], g.air[2]);
+	p.Set1f("ambient", g.ambient);
+	p.Set1i("bakeOn", bakeOn ? 1 : 0);
+	BindTexture(p, "texGiantBake", 15, GL_TEXTURE_CUBE_MAP, bakeOn ? gb.tex : 0);
+	p.Set1f("bakeTexel", 2.6f/1024.f);
+	p.Set1f("bakeK", 1400.f);
+	p.Set1i("hasAtm", trans ? 1 : 0);
+	p.Set1f("atmTop", topR);
+	BindTexture(p, "texTrans", 8, GL_TEXTURE_2D, trans ? trans : m_TexBlue);
+	m_RE.glEnable(GL_BLEND);
+	m_RE.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	sphere.DrawGL();
+	m_RE.glDisable(GL_BLEND);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 13);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+	m_RE.glActiveTexture(GL_TEXTURE0 + 15);
+	m_RE.glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 	return true;
 }
 
@@ -2742,7 +3985,7 @@ bool AuVolClouds::DrawSea(const AuVolSea& s, AuGLVAO& sea, const AuMatrix4x4& pr
 	return true;
 }
 
-bool AuVolClouds::CopyScene(GLint framebuffer)
+bool AuVolClouds::CopyScene(GLint framebuffer, const int* rect)
 {
 	AuGpuPassScope gpuPass(AuPerfTimers::GP_AtmCopy);
 	if(!m_CopyFBO)
@@ -2753,7 +3996,10 @@ bool AuVolClouds::CopyScene(GLint framebuffer)
 	if(m_ViewW != m_CopyW || m_ViewH != m_CopyH)
 	{
 		m_RE.glBindTexture(GL_TEXTURE_2D, m_TexCopy);
-		m_RE.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_ViewW, m_ViewH, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+		if(AuGLSLShader::ExpGraphics())
+			m_RE.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, m_ViewW, m_ViewH, 0, GL_RGBA, GL_FLOAT, 0);
+		else
+			m_RE.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_ViewW, m_ViewH, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
 		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		m_RE.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2766,9 +4012,23 @@ bool AuVolClouds::CopyScene(GLint framebuffer)
 	}
 	while(m_RE.glGetError() != GL_NO_ERROR)
 		;
+	int x0 = 0, y0 = 0, x1 = m_ViewW, y1 = m_ViewH;
+	if(rect)
+	{
+		x0 = MAX(0, rect[0] - m_ViewX - 2);
+		y0 = MAX(0, rect[1] - m_ViewY - 2);
+		x1 = MIN(m_ViewW, rect[0] - m_ViewX + rect[2] + 2);
+		y1 = MIN(m_ViewH, rect[1] - m_ViewY + rect[3] + 2);
+		if(x1 <= x0 || y1 <= y0)
+		{
+			x0 = y0 = 0;
+			x1 = m_ViewW;
+			y1 = m_ViewH;
+		}
+	}
 	m_RE.glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 	m_RE.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_CopyFBO);
-	m_RE.glBlitFramebuffer(m_ViewX, m_ViewY, m_ViewX + m_ViewW, m_ViewY + m_ViewH, 0, 0, m_ViewW, m_ViewH, GL_COLOR_BUFFER_BIT,
+	m_RE.glBlitFramebuffer(m_ViewX + x0, m_ViewY + y0, m_ViewX + x1, m_ViewY + y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT,
 			GL_NEAREST);
 	bool copied = m_RE.glGetError() == GL_NO_ERROR;
 	m_RE.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
@@ -2874,6 +4134,7 @@ void AuVolClouds::DrawVolume(const AuVolCloudWorld& w, float, int scalePercent)
 		BindTexture(p, "texDepth", 9, GL_TEXTURE_2D, m_TexDepth);
 		BindTexture(p, "texBlue", 8, GL_TEXTURE_2D, m_TexBlue);
 		p.Set1i("volFlags", VOL_FLAGS);
+		p.Set1f("expLimb", AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive() ? 1.f : 0.f);
 		p.Set1i("deckSplit", 1);
 		p.Set1f("pixelAngle", m_TanHalf[1]*2.f/lowH);
 		p.Set1f("layerRadius", w.layerRadius);

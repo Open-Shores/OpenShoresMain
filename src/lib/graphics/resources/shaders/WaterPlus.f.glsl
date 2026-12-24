@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OpenShores
 
 #version 150
+#ExpLight
 
 uniform mat4							p;
 uniform mat4							mv;
@@ -369,6 +370,10 @@ void main()
 		pointLit += lightCol[i]*max(dot(n, toLight/d), 0.)/(lightK[i].x*d + lightK[i].y*d*d + .001);
 	}
 	vec3 lit = sunLit + vec3(ambient) + min(pointLit, vec3(1.));
+#ifdef EXP_LIGHT
+	vec3 expFillW = expGroundA.rgb + expSkySH[0].rgb*.282095 + vec3(expGroundB.w);
+	lit = mix(lit, expEncode(sunLit + min(pointLit, vec3(1.)) + expFillW), expGroundA.w);
+#endif
 
 	vec3 body = base*lit;
 	vec3 tint = clamp(base/max(max(base.r, max(base.g, base.b)), .001), vec3(.05), vec3(1.));
@@ -426,6 +431,9 @@ void main()
 	}
 	}
 	vec3 foamLit = sunLit + vec3(ambient) + min(pointLit, vec3(.5));
+#ifdef EXP_LIGHT
+	foamLit = mix(foamLit, expEncode(sunLit + min(pointLit, vec3(.5)) + expFillW), expGroundA.w);
+#endif
 	foamLit /= max(1., max(foamLit.r, max(foamLit.g, foamLit.b)));
 	color = mix(color, mix(vec3(.85), tint, .15)*foamLit, clamp(foam, 0., .8));
 

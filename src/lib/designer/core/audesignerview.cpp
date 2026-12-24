@@ -49,6 +49,8 @@
 #include "augame.h"
 #include "auglmodelmaker.h"
 #include "auglsl.h"
+#include "auexppost.h"
+#include "auvolclouds.h"
 #include "auimagedialog.h"
 #include "auitdesignprops.h"
 #include "auitemmanipulator.h"
@@ -2231,6 +2233,7 @@ void AuDesignerView::paintGL()
 		m_RenderInfo->re->GLSL().RebuildIfStale();
 	}
 	bool showWait = m_bWaitingForScene || m_SceneAtomTransition || !auApp->IsSceneConnected();
+	AuExpPost::SetHold(showWait);
 
 	bool minimized = window()->isMinimized();
 	if(minimized)
@@ -2443,6 +2446,8 @@ void AuDesignerView::RenderScene()
 			CreateDeviceObjects(sceneAtom);			// Tell atoms to create scene data they need.
 		}
 		RenderScene(sceneAtom);						// Render the objects in the scene.
+		if(AuGLSLShader::ExpGraphics())
+			m_RenderInfo->re->ExpPost()->End();
 		FinishScene();								// Unlock the scene atom.
 		ShowOrderLoc();
 	}
@@ -3288,6 +3293,21 @@ bool AuDesignerView::StartScene(DaPerson** sceneAtom)
 	// Enable depth calculations
 	m_RenderInfo->re->glEnable(GL_DEPTH_TEST);
 
+	if(AuGLSLShader::ExpGraphics() && !IsInNewDesignEnvironment())
+	{
+		static AuTimedSetting s_ExpBloom("/Settings/ExpBloom", 100);
+		static AuTimedSetting s_ExpAutoExposure("/Settings/ExpAutoExposure", 1);
+		static AuTimedSetting s_ExpGrain("/Settings/ExpGrain", 1);
+		static AuTimedSetting s_ExpToneMap("/Settings/ExpToneMap", 0);
+		static AuTimedSetting s_ExpFlare("/Settings/ExpFlare", 0);
+		static AuTimedSetting s_ExpSurface("/Settings/ExpSurface", 1);
+		if(s_ExpSurface.Value() <= 0)
+			AuVolClouds::ReleaseExpSurfaces(*m_RenderInfo->re);
+		AuExpPost::SetSettings(s_ExpBloom.Value(), s_ExpAutoExposure.Value(), s_ExpGrain.Value(), s_ExpToneMap.Value(),
+				s_ExpFlare.Value());
+		m_RenderInfo->re->ExpPost()->Begin();
+	}
+
 	// Clear the color and depth buffers. (Clears the background.)
 	m_RenderInfo->re->glClearColor(0,0,0,1);
 	m_RenderInfo->re->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -3348,7 +3368,9 @@ void AuDesignerView::RenderScene(DaPerson* sceneAtom)
 		OldShipRender(sceneAtom);
 	}
 
-	AuShroudFog::DrawGrade(*m_RenderInfo->re, false);
+	if(AuGLSLShader::ExpGraphics())
+		m_RenderInfo->re->ExpPost()->End();
+	AuShroudFog::DrawGrade(*m_RenderInfo->re, AuGLSLShader::ExpGraphics());
 
 	AuGpuPassScope gpuHud(AuPerfTimers::GP_Hud);
 	if(s_RenderScene)

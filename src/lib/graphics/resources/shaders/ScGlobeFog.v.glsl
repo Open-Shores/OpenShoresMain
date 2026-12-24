@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifndef PER_PIXEL_LIGHTING
 #SunLightGlobe
@@ -65,10 +66,18 @@ void main()
 			texCoordIndex.w * vertAlpha);
 
 	// Self Illumination
+#ifdef EXP_LIGHT
+	vertColor.rgb = mix(vertColor.rgb, expGlowLocked(vec3(1,1,1)), patGlow().w);
+#else
 	vertColor.rgb = mix(vertColor.rgb, vec3(1,1,1), patGlow().w);
+#endif
 
 	// Glow
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(patGlow().rgb), vec3(1., 1., 1.));
+#else
 	vertColor.rgb = min(vertColor.rgb + patGlow().rgb, vec3(1., 1., 1.));
+#endif
 #endif
 
 	vertCloakP = vec4(positionShine.xyz, 1. - abs(dot(eyeN.xyz, -gl_Position.xyz/max(length(gl_Position.xyz), 1e-6))));

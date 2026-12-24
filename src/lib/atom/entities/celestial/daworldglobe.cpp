@@ -6,6 +6,8 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "daworldglobe.h"
+#include "auexpatmo.h"
+#include "auexppost.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucombat.h"
@@ -2957,11 +2959,95 @@ void DaWorldGlobe::RenderBeltRocks(const AuMatrix4x4& projection, const AuMatrix
 	re.VolClouds()->DrawRing(belt, projection, model*Transform().Inverse());
 }
 
+static bool ExpAirOn(AuGLEffects& re);
+
+static bool ExpAirlessOn(AuGLEffects& re)
+{
+	static AuTimedSetting s_ExpAirless("/Settings/ExpAirlessGlobe", 0);
+	return AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive() && s_ExpAirless.Value() >= 1 && re.VolCloudView()
+			&& re.VolClouds()->Ready();
+}
+
+static double ExpAirlessPixels(const AuMatrix4x4& projection, const AuMatrix4x4& model, double radius, AuGLEffects& re)
+{
+	GLint viewport[4] = { 0, 0, 0, 0 };
+	re.glGetIntegerv(GL_VIEWPORT, viewport);
+	double d = AuPoint(model.UnProject(re.EyeLocation())).Length();
+	return d > radius ? radius/sqrt(d*d - radius*radius)*fabs(projection[5])*viewport[3]*.5 : 1000000000.;
+}
+
+static void ExpAirlessFill(AuVolCloudWorld& w, AuGLEffects& re, const AuMatrix4x4& model, double sea,
+		const DaAtomList& subs)
+{
+	w.ringId = 0;
+	w.ringInner = 0.f;
+	w.ringOuter = 0.f;
+	w.ringSeed = 0.f;
+	for(DaAtomList::const_iterator si = subs.cbegin(); si != subs.cend(); si++)
+	{
+		const DaWorldRing* ring = dynamic_cast<const DaWorldRing*>(*si);
+		if(!ring)
+			continue;
+		double inside, outside;
+		ring->Radii(inside, outside);
+		double rad = ring->Location().Length();
+		w.ringId = ring->Id().GetID();
+		w.ringInner = (float)(rad - inside);
+		w.ringOuter = (float)(rad + outside);
+		w.ringSeed = (float)(ring->GenSeed()%1009)/1009.f;
+		break;
+	}
+	w.cells[0] = w.cells[1] = 1.f;
+	w.surfRadius = (float)sea;
+	w.layerRadius = w.surfRadius;
+	w.liftFeet = 0.f;
+	const AuGLSun& sun = re.Sun(0);
+	w.sunPos = model.UnProject(sun.m_LocX, sun.m_LocY, sun.m_LocZ);
+	w.sunColor[0] = sun.m_Enabled ? sun.m_ColorR : 0.f;
+	w.sunColor[1] = sun.m_Enabled ? sun.m_ColorG : 0.f;
+	w.sunColor[2] = sun.m_Enabled ? sun.m_ColorB : 0.f;
+	w.sunAtten = sun.m_Attenuation > 0.f ? sun.m_Attenuation : 1.f;
+	w.sunRadius = sun.m_DiskRadius;
+}
+
+void AuGLSLExpEye(AuOpenGLFunctions& GLf, float x, float y, float z, float lunar);
+
 void DaWorldGlobe::RenderFarFade(const AuMatrix4x4& projection, const AuMatrix4x4& model, AuGLEffects& re, float ambient)
 {
 	AuGpuPassScope gpuPass(AuPerfTimers::GP_Atmosphere);
-	if(AuVolClouds::AtmMode() != 1)
+	if(AuVolClouds::AtmMode() != 1 || (m_byAtmDensity && ExpAirOn(re)))
 		return;
+	if(!m_byAtmDensity && m_Atmosphere.VAO() && ExpAirlessOn(re))
+	{
+		double sw = FeetPerOrbit()/2;
+		float hand = (float)((AuPoint(model.UnProject(re.EyeLocation())).Length() - sw*.08)/(sw*.17));
+		hand = hand < 0.f ? 0.f : hand > 1.f ? 1.f : hand;
+		hand = hand*hand*(3.f - 2.f*hand);
+		if(hand <= 0.f)
+			return;
+		bool drawn = false;
+		if(re.VolClouds()->Capture(projection, model))
+		{
+			re.VolClouds()->DepthReuseWindow(false);
+			DaAtomList subs;
+			ListSubatoms(subs);
+			AuVolCloudWorld volWorld;
+			ExpAirlessFill(volWorld, re, model, SeaLevelRadius(), subs);
+			QColor air = AtmosphereColor();
+			AuExpSurf surf;
+			AuVolClouds::SetExpSurface(ExpSurfFill(surf) ? &surf : 0);
+			m_Atmosphere.SelectGL();
+			drawn = re.VolClouds()->DrawExpGlobe(volWorld, m_Atmosphere, projection, model, Id().GetID(), 0,
+					SeaLevelEquatorDivisions(), m_glTexFarSurface, air.redF(), air.greenF(), air.blueF(), 0.f, 0.f,
+					OrbitZone() == OZONE_Inferno, hand, true, 0);
+			m_Atmosphere.DeselectGL();
+			AuVolClouds::SetExpSurface(0);
+		}
+		if(drawn)
+			return;
+	}
+	if(AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+		ambient = 0.f;
 	double viewDistance = AuPoint(model.UnProject(re.EyeLocation())).Length();
 	float fade = (float)MAX(MIN(1., (viewDistance - FeetPerOrbit()/4)/(FeetPerOrbit()/4)), 0.);
 	if(m_byAtmDensity)
@@ -2996,6 +3082,82 @@ void DaWorldGlobe::RenderFarFade(const AuMatrix4x4& projection, const AuMatrix4x
 	re.VolClouds()->DrawFarFade(m_glTexFarSurface, atm, (float)m_byAtmDensity/200.f, MIN(ambient, .15f), fade, projection, model);
 }
 
+static int ExpAirSetting()
+{
+	static AuTimedSetting s_ExpAtmosphere("/Settings/ExpAtmosphere", 2);
+	return s_ExpAtmosphere.Value();
+}
+
+static bool ExpAirOn(AuGLEffects& re)
+{
+	return AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive() && ExpAirSetting() >= 1
+			&& AuVolClouds::AtmMode() == 1 && AuExpAtmo::Ready(re);
+}
+
+static int ExpCloudShellSize()
+{
+	static AuTimedSetting s_ExpCloudShell("/Settings/ExpCloudShell", 1);
+	int mode = s_ExpCloudShell.Value();
+	return mode >= 2 ? 2048 : mode == 1 ? 1024 : 0;
+}
+
+static int ExpSurfaceSize()
+{
+	static AuTimedSetting s_ExpSurface("/Settings/ExpSurface", 1);
+	int mode = s_ExpSurface.Value();
+	return mode >= 2 ? 2048 : mode == 1 ? 1024 : 0;
+}
+
+bool DaWorldGlobe::ExpSurfFill(AuExpSurf& s) const
+{
+	s.key = Id().GetID();
+	s.size = ExpSurfaceSize();
+	if(!s.size || !m_glTexFarSurface)
+		return false;
+	m_GlobeLock.lockForRead();
+	int customTag = AuCustomWorlds::TagOf(m_TerrainWaterFactor);
+	const AuCustomWorld* custom = customTag ? AuCustomWorlds::ByTag(customTag) : 0;
+	if(custom && custom->HasHeightmap())
+	{
+		m_GlobeLock.unlock();
+		return false;
+	}
+	const AuTerrainGen::Params gen = m_TerrainGenCache.Get(m_TerrainXOff, m_TerrainYOff, m_TerrainFrequency,
+			m_TerrainPersistence, m_Radius100km, m_byWater, 0, custom ? custom->m_Style : -1);
+	m_GlobeLock.unlock();
+	s.domain[0] = (float)(gen.frequency/PI);
+	s.domain[1] = (float)(gen.xoff*.0137);
+	s.domain[2] = (float)(gen.yoff*.0137);
+	s.domain[3] = (float)((gen.xoff - gen.yoff)*.0091);
+	s.seed = AuTerrainGen::Hash((int32_t)(gen.xoff*100.), (int32_t)(gen.yoff*100.), 7, 0x2545f491u);
+	s.style = gen.style;
+	s.gain = (float)AuTerrainGen::Gain(gen);
+	s.sea[0] = (float)gen.seaShift;
+	s.sea[1] = (float)gen.landTop;
+	s.sea[2] = (float)gen.seaBottom;
+	s.water = m_byWater > 0;
+	s.reliefK = (float)(TreeLineMSL()/MAX(SeaLevelRadius(), 1.));
+	s.airless = m_byAtmDensity == 0;
+	s.frigid = OrbitZone() == OZONE_Frigid;
+	s.seedC = (float)(Id().GetID()%997)*.37f;
+	return true;
+}
+
+static void ExpAirFill(AuExpAtmWorld& w, double sea, double top, int density, int type, bool giant, ORBITZONE zone,
+		const QColor& air)
+{
+	w.seaRadius = sea;
+	w.atmRadius = top;
+	w.densityByte = density;
+	w.atmType = type;
+	w.giant = giant;
+	w.frigid = zone == OZONE_Frigid;
+	w.inferno = zone == OZONE_Inferno;
+	w.air[0] = (float)air.redF();
+	w.air[1] = (float)air.greenF();
+	w.air[2] = (float)air.blueF();
+}
+
 void DaWorldGlobe::RenderAtmScatter(const AuMatrix4x4& projection, const AuMatrix4x4& model, AuGLEffects& re, float strength)
 {
 	AuGpuPassScope gpuPass(AuPerfTimers::GP_Atmosphere);
@@ -3015,6 +3177,27 @@ void DaWorldGlobe::RenderAtmScatter(const AuMatrix4x4& projection, const AuMatri
 	atm.air[0] = (float)air.redF();
 	atm.air[1] = (float)air.greenF();
 	atm.air[2] = (float)air.blueF();
+	if(!m_VolUnderWater && ExpAirOn(re))
+	{
+		AuExpAtmWorld w;
+		w.seaRadius = SeaLevelRadius();
+		w.atmRadius = AtmosphereRadius();
+		w.densityByte = m_byAtmDensity;
+		w.atmType = (int)AtmosphereType();
+		w.giant = IsGasGiant();
+		w.frigid = OrbitZone() == OZONE_Frigid;
+		w.inferno = OrbitZone() == OZONE_Inferno;
+		w.key = Id().GetID();
+		w.air[0] = atm.air[0];
+		w.air[1] = atm.air[1];
+		w.air[2] = atm.air[2];
+		const AuWxProfile wxp = WxProfile();
+		w.aurora = wxp.aurora;
+		for(int i=0; i<3; i++)
+			w.auroraColor[i] = wxp.auroraColor[i];
+		if(re.VolClouds()->DrawExpAtmosphere(atm, w, projection, model, ExpAirSetting() == 2))
+			return;
+	}
 	re.VolClouds()->DrawAtmosphere(atm, projection, model);
 }
 
@@ -5377,6 +5560,10 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 		int viewerContext, double viewerAlt, bool clouds, float atmIllumination, float atmOpacity)
 {
 	AuGpuPassScope gpuPass(AuPerfTimers::GP_Atmosphere);
+	if(viewerContext >= 2 && AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+		atmIllumination *= .1f;
+	if(viewerContext >= 2 && AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+		atmIllumination = 0.f;
 	if(viewerContext == 2)
 	{
 		// Far Globe
@@ -5557,13 +5744,16 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 			// Render outer atmosphere shell with culling reversed so it is visible from the inside.
 			re.glFrontFace(GL_CCW);
 
-			m_Atmosphere.SelectGL();
-			m_Atmosphere.DrawGL();
+			if(m_VolUnderWater || !ExpAirOn(re))
+			{
+				m_Atmosphere.SelectGL();
+				m_Atmosphere.DrawGL();
+			}
 
 			re.GLSL().AtmosphereShader().Deselect();
 
 			const AuWxProfile wx = WxProfile();
-			if(wx.aurora > 0.f)
+			if(wx.aurora > 0.f && (m_VolUnderWater || !ExpAirOn(re)))
 			{
 				const AuGLSun& sun0 = re.Sun(0);
 				AuPoint sunDir = model.UnProject(sun0.m_LocX, sun0.m_LocY, sun0.m_LocZ);
@@ -5765,9 +5955,18 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 				if(volCaptured)
 				{
 					double sw = FeetPerOrbit()/2;
-					volHand = (float)((viewDistance - sw*.2)/(sw*.4));
+					volHand = AuGLSLShader::ExpGraphics() ? (float)((viewDistance - sw*.08)/(sw*.17))
+							: (float)((viewDistance - sw*.2)/(sw*.4));
 					volHand = volHand < 0.f ? 0.f : volHand > 1.f ? 1.f : volHand;
 					volHand = volHand*volHand*(3.f - 2.f*volHand);
+					if(AuGLSLShader::ExpGraphics())
+					{
+						AuExpSurf surf;
+						AuVolClouds::SetExpSurface(ExpSurfFill(surf) ? &surf : 0);
+						re.VolClouds()->WarmExpShell(volWorld, Id().GetID(), ExpCloudShellSize(), viewDistance,
+								m_glTexFarSurface);
+						AuVolClouds::SetExpSurface(0);
+					}
 					re.VolClouds()->DrawShadow(volWorld, .62f);
 					if(volHand < 1.f)
 					{
@@ -5913,8 +6112,24 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 			if(volCaptured && volHand > 0.f)
 			{
 				re.GLSL().AtmosphereShader().Deselect();
-				re.VolClouds()->DrawGlobe(volWorld, m_Atmosphere, projection * model, m_glTexFarSurface, atmColor.redF(), atmColor.greenF(),
-						atmColor.blueF(), (float)m_byAtmDensity/200.f, atmIllumination, OrbitZone() == OZONE_Inferno, volHand, true);
+				bool expDrawn = false;
+				if(AuGLSLShader::ExpGraphics())
+				{
+					AuExpAtmWorld air;
+					ExpAirFill(air, SeaLevelRadius(), AtmosphereRadius(), m_byAtmDensity, (int)AtmosphereType(), IsGasGiant(),
+							OrbitZone(), AtmosphereColor());
+					AuExpSurf surf;
+					AuVolClouds::SetExpSurface(ExpSurfFill(surf) ? &surf : 0);
+					expDrawn = re.VolClouds()->DrawExpGlobe(volWorld, m_Atmosphere, projection, model, Id().GetID(),
+							ExpCloudShellSize(), SeaLevelEquatorDivisions(), m_glTexFarSurface, atmColor.redF(),
+							atmColor.greenF(), atmColor.blueF(), (float)m_byAtmDensity/200.f, atmIllumination,
+							OrbitZone() == OZONE_Inferno, volHand, true, m_byAtmDensity && ExpAirOn(re) ? &air : 0);
+					AuVolClouds::SetExpSurface(0);
+				}
+				if(!expDrawn)
+					re.VolClouds()->DrawGlobe(volWorld, m_Atmosphere, projection * model, m_glTexFarSurface, atmColor.redF(),
+							atmColor.greenF(), atmColor.blueF(), (float)m_byAtmDensity/200.f, atmIllumination,
+							OrbitZone() == OZONE_Inferno, volHand, true);
 			}
 
 			m_Atmosphere.DeselectGL();
@@ -5944,15 +6159,50 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 			// Viewer is not inside the atmosphere but can see the contents of the atmosphere from a distance.
 			m_Atmosphere.SelectGL();
 
-			if(viewerContext == 2 && VolCloudsActive(re))
+			bool airlessDrawn = false;
+			if(viewerContext == 2 && !m_byAtmDensity && ExpAirlessOn(re)
+					&& ExpAirlessPixels(projection, model, SeaLevelRadius(), re) >= 8.)
+			{
+				DaAtomList subs;
+				ListSubatoms(subs);
+				AuVolCloudWorld volWorld;
+				ExpAirlessFill(volWorld, re, model, SeaLevelRadius(), subs);
+				re.VolClouds()->SetView(projection, model);
+				AuExpSurf surf;
+				AuVolClouds::SetExpSurface(ExpSurfFill(surf) ? &surf : 0);
+				airlessDrawn = re.VolClouds()->DrawExpGlobe(volWorld, m_Atmosphere, projection, model, Id().GetID(), 0,
+						SeaLevelEquatorDivisions(), m_glTexFarSurface, atmColor.redF(), atmColor.greenF(), atmColor.blueF(),
+						0.f, atmIllumination, OrbitZone() == OZONE_Inferno, 1.f, false, 0);
+				AuVolClouds::SetExpSurface(0);
+			}
+			if(airlessDrawn)
+			{
+			}
+			else if(viewerContext == 2 && VolCloudsActive(re))
 			{
 				double viewDistance = AuPoint(model.UnProject(re.EyeLocation())).Length();
 				VolCloudStormWork(viewDistance);
 				AuVolCloudWorld volWorld;
 				VolCloudFill(volWorld, re, model, false);
 				re.VolClouds()->SetView(projection, model);
-				re.VolClouds()->DrawGlobe(volWorld, m_Atmosphere, projection * model, m_glTexFarSurface, atmColor.redF(), atmColor.greenF(),
-						atmColor.blueF(), atmAlpha, atmIllumination, OrbitZone() == OZONE_Inferno, 1.f, false);
+				bool expDrawn = false;
+				if(AuGLSLShader::ExpGraphics())
+				{
+					AuExpAtmWorld air;
+					ExpAirFill(air, SeaLevelRadius(), AtmosphereRadius(), m_byAtmDensity, (int)AtmosphereType(), IsGasGiant(),
+							OrbitZone(), AtmosphereColor());
+					AuExpSurf surf;
+					AuVolClouds::SetExpSurface(ExpSurfFill(surf) ? &surf : 0);
+					expDrawn = re.VolClouds()->DrawExpGlobe(volWorld, m_Atmosphere, projection, model, Id().GetID(),
+							ExpCloudShellSize(), SeaLevelEquatorDivisions(), m_glTexFarSurface, atmColor.redF(),
+							atmColor.greenF(), atmColor.blueF(), atmAlpha, atmIllumination, OrbitZone() == OZONE_Inferno, 1.f,
+							false, m_byAtmDensity && ExpAirOn(re) ? &air : 0);
+					AuVolClouds::SetExpSurface(0);
+				}
+				if(!expDrawn)
+					re.VolClouds()->DrawGlobe(volWorld, m_Atmosphere, projection * model, m_glTexFarSurface, atmColor.redF(),
+							atmColor.greenF(), atmColor.blueF(), atmAlpha, atmIllumination, OrbitZone() == OZONE_Inferno, 1.f,
+							false);
 			}
 			else if(viewerContext == 2 && g_Au.DrawClouds())
 			{
@@ -5974,6 +6224,11 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 					re.GLSL().FarGlobeLitLavaCloudsShader().SetAmbientLight(atmIllumination);
 
 					re.GLSL().FarGlobeLitLavaCloudsShader().SetShadowBodiesLocal(model);
+					if(AuGLSLShader::ExpGraphics())
+					{
+						AuPoint eyeExp = model.UnProject(re.EyeLocation());
+						AuGLSLExpEye(re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+					}
 
 					// Suns
 					for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
@@ -6009,6 +6264,11 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 					re.GLSL().FarGlobeLitCloudsShader().SetAmbientLight(atmIllumination);
 
 					re.GLSL().FarGlobeLitCloudsShader().SetShadowBodiesLocal(model);
+					if(AuGLSLShader::ExpGraphics())
+					{
+						AuPoint eyeExp = model.UnProject(re.EyeLocation());
+						AuGLSLExpEye(re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+					}
 
 					// Suns
 					for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
@@ -6044,6 +6304,11 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 					re.GLSL().FarGlobeLitLavaShader().SetAmbientLight(atmIllumination);
 
 					re.GLSL().FarGlobeLitLavaShader().SetShadowBodiesLocal(model);
+					if(AuGLSLShader::ExpGraphics())
+					{
+						AuPoint eyeExp = model.UnProject(re.EyeLocation());
+						AuGLSLExpEye(re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+					}
 
 					// Suns
 					for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
@@ -6075,6 +6340,11 @@ void DaWorldGlobe::RenderAtmosphere(const AuMatrix4x4& projection, const AuMatri
 					re.GLSL().FarGlobeLitShader().SetAmbientLight(atmIllumination);
 
 					re.GLSL().FarGlobeLitShader().SetShadowBodiesLocal(model);
+					if(AuGLSLShader::ExpGraphics())
+					{
+						AuPoint eyeExp = model.UnProject(re.EyeLocation());
+						AuGLSLExpEye(re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+					}
 
 					// Suns
 					for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
@@ -10866,7 +11136,7 @@ static int TerrainShadowLod(int cascade)
 static int TerrainDetailLod(const AuGLTriVAO& vao, const AuPoint& viewer)
 {
 	static AuTimedSetting s_Setting("/Settings/TerrainDetail", 1);
-	int detail = s_Setting.Value();
+	int detail = AuVolClouds::Classic() ? 0 : s_Setting.Value();
 	if(detail <= 0 || !vao.HasBound())
 		return 0;
 	double range = sqrt(g_Au.DetailedTerrainRangeFt2());
@@ -11079,6 +11349,12 @@ void DaWorldGlobe::RenderNearGlobe(const AuMatrix4x4& projection, const AuMatrix
 		float ambientLight)
 {
 	m_NearCapDrew = false;
+	if(AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+	{
+		double k = (AuPoint(model.UnProject(ari.re->EyeLocation())).Length()/MAX(SeaLevelRadius(), 1.) - 1.02)/.06;
+		k = MAX(MIN(k, 1.), 0.);
+		ambientLight *= (float)(1. - k*k*(3. - 2.*k));
+	}
 	if(g_Au.m_DebugSwitches & 0x00000008)
 		return;
 
@@ -11112,6 +11388,11 @@ void DaWorldGlobe::RenderNearGlobe(const AuMatrix4x4& projection, const AuMatrix
 		ari.re->GLSL().NearGlobeLavaShader().SetAmbientLight(ambientLight);
 
 		ari.re->GLSL().NearGlobeLavaShader().SetShadowBodiesLocal(model);
+		if(AuGLSLShader::ExpGraphics())
+		{
+			AuPoint eyeExp = model.UnProject(ari.re->EyeLocation());
+			AuGLSLExpEye(*ari.re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+		}
 
 		// Suns
 		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)
@@ -11143,6 +11424,11 @@ void DaWorldGlobe::RenderNearGlobe(const AuMatrix4x4& projection, const AuMatrix
 		ari.re->GLSL().NearGlobeShader().SetAmbientLight(ambientLight);
 
 		ari.re->GLSL().NearGlobeShader().SetShadowBodiesLocal(model);
+		if(AuGLSLShader::ExpGraphics())
+		{
+			AuPoint eyeExp = model.UnProject(ari.re->EyeLocation());
+			AuGLSLExpEye(*ari.re, (float)eyeExp.x, (float)eyeExp.y, (float)eyeExp.z, m_byAtmDensity ? 0.f : 1.f);
+		}
 
 		// Suns
 		for(int sunIndex=0; sunIndex<MAX_SUNS; sunIndex++)

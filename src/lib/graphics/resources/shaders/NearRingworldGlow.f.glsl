@@ -6,6 +6,7 @@
 
 // Fragment shader for rendering a single texture modulated using a color.
 #version 150
+#ExpLight
 
 uniform sampler2D						tex;					// Texture.
 
@@ -18,7 +19,11 @@ void main()
 {
 	fragColor = texture(tex, vertTexCoord);
 	float glow = 1-fragColor.a;									// 1-alpha in the near globe texture is a glow factor.
+#ifdef EXP_LIGHT
+	vec3 glowColor = vertColor.rgb + expGlowLocked(vec3(glow,glow,glow));
+#else
 	vec3 glowColor = vertColor.rgb + vec3(glow,glow,glow);		// Brighten incoming vertex color.
+#endif
 	glowColor = min(glowColor, vec3(1,1,1));
 	fragColor.rgb *= glowColor;
 	fragColor.a = 1;

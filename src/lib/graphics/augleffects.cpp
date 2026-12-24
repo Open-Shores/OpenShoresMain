@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #include "augleffects.h"
+#include "auexppost.h"
 #include "auvolclouds.h"
 //
 #include "autexturelib.h"
@@ -950,7 +951,15 @@ AuGLEffects::AuGLEffects()
 	m_EyePos = AuPoint(0,0);
 	m_HUDItemsTexture = 0;
 	m_VolClouds = 0;
+	m_ExpPost = 0;
 	m_VolCloudView = false;
+}
+
+AuExpPost* AuGLEffects::ExpPost()
+{
+	if(!m_ExpPost)
+		m_ExpPost = new AuExpPost(*this);
+	return m_ExpPost;
 }
 
 AuVolClouds* AuGLEffects::VolClouds()

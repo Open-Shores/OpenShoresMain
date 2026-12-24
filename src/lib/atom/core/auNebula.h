@@ -17,6 +17,7 @@
 
 class AuAtomRenderInfo;
 class AuGLSLVolCloud;
+class AuExpSky;
 
 struct galParticle
 {
@@ -58,6 +59,10 @@ public:
 	int									m_BakedNebulaMode = -1;
 	int									m_BakedNebulaQuality = -1;
 	AuGLSLVolCloud*						m_NebVolProgram = 0;
+	AuExpSky*							m_ExpSky = 0;
+	QVector<quint32>					m_ExpLookRgba;
+	QVector<float>						m_ExpLookZ;
+	AuPoint								m_ExpPos;
 	GLuint								m_img;
 	QVector<nebParticle>				m_vNebula;
 	QVector<galParticle>				m_vStars;		// These stars depict the stars in our Galaxy and the blue aura clouds.

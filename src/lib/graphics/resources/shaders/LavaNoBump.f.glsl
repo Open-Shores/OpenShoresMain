@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 140
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -375,7 +376,11 @@ void main()
 	// Lava is not transparent.
 	vec3 lavaColor = (texture(tex, vertTexCoordFog.xy).rgb + texture(tex, vertTexCoord2.xy).rgb
 			+ texture(tex, vertTexCoord2.zw).rgb)/6;
+#ifdef EXP_LIGHT
+	fragColor = vec4(min(lavaColor*vertColor.rgb + expGlowLocked(lavaColor*lavaColor*vec3(2.2, 1.6, 1.2)), vec3(1.)), 1);
+#else
 	fragColor = vec4(min(lavaColor*vertColor.rgb + lavaColor*lavaColor*vec3(2.2, 1.6, 1.2), vec3(1.)), 1);
+#endif
 
 	// Calculate fog effect on fragment color that increases alpha with fog density.
 	// Fog density value is 1 for full fog, 0 for no fog.

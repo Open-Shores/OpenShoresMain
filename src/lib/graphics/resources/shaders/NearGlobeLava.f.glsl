@@ -7,6 +7,7 @@
 
 // Fragment shader for rendering a single texture modulated using a color.
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -192,6 +193,40 @@ void computeSunLight(SunLight sun,
 #endif
 }
 
+#ifdef EXP_LIGHT
+#ExpLight
+uniform vec4							expEye;
+
+vec3 expSunLunar(SunLight sun, vec3 P, vec3 N, vec3 V)
+{
+	if(!sun.enabled || sun.attenuation <= 0.)
+		return vec3(0.);
+	vec3 toSun = sun.position - P;
+	float d = max(length(toSun), 1e-6);
+	vec3 L = toSun/d;
+	float ang = atan(sun.radius, d);
+	float mu = dot(N, L);
+	float nl = max(max(mu, cos(acos(clamp(mu, -1., 1.)) - ang) - (1. - cos(ang))), 0.);
+	float f = mix(nl, nl/(nl + max(dot(N, V), .05)), expEye.w);
+	vec3 E = sun.color/(sun.attenuation*d*d);
+#ifdef SHADOWS
+	if(f > 0.)
+		E *= sunUnshadowed(P, sun.position, sun.radius);
+#endif
+	return E*f;
+}
+
+vec3 expLunar(LightSources light, vec3 P, vec3 N, vec3 color)
+{
+	if(expLightA.w <= 0.)
+		return color;
+	vec3 V = normalize(expEye.xyz - P);
+	vec3 lin = expSunLunar(light.sun0, P, N, V) + expSunLunar(light.sun1, P, N, V) + expSunLunar(light.sun2, P, N, V)
+			+ expLightA.rgb;
+	return mix(color, pow(max(lin, vec3(0.)), vec3(1./2.2)), expLightA.w);
+}
+#endif
+
 vec3 computeSolarLighting(LightSources light,
 			float shininess,
 			vec3 P,
@@ -225,6 +260,9 @@ vec3 computeSolarLighting(LightSources light,
 
 	vec3 color = vec3(light.ambient,light.ambient,light.ambient) + diffuseSum + specularSum;
 
+#ifdef EXP_LIGHT
+	color = expLunar(light, P, N, color);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 
@@ -252,7 +290,11 @@ void main()
 #ifdef PER_PIXEL_LIGHTING
 	vec4 vertColor = vec4(computeSolarLighting(light, vertLitShininess, vertLitP, normalize(vertLitN)), 1) * vertLitScale;
 #endif
+#ifdef EXP_LIGHT
+	vec3 glowColor = vertColor.rgb + expGlowLocked(vec3(glow,glow,glow));
+#else
 	vec3 glowColor = vertColor.rgb + vec3(glow,glow,glow);		// Brighten incoming vertex color.
+#endif
 	glowColor = min(glowColor, vec3(1,1,1));
 	fragColor.rgb *= glowColor;
 	fragColor.a = 1;

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 #ifndef PER_PIXEL_HAIR_GLOSS
@@ -44,7 +45,11 @@ void main()
 #ifdef PER_PIXEL_LIGHTING
 	vec4 vertColor = vec4(computeLighting(light, vertLitShininess, vertLitReflectiveness * PER_PIXEL_HAIR_GLOSS, vertLitP,
 			normalize(vertLitN)), 1) * vertLitScale;
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(glowAlpha.rgb), vec3(1.5, 1.5, 1.5));
+#else
 	vertColor.rgb = min(vertColor.rgb + glowAlpha.rgb, vec3(1.5, 1.5, 1.5));
+#endif
 #endif
 	fragColor = texCol * hairColor * vertColor;
 	if(cloak.x > 0. && cloak.w > 0.)

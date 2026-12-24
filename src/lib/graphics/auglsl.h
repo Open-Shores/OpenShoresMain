@@ -215,7 +215,9 @@ class AUGL_DLL AuPerfTimers
 public:
 	enum GpuPass { GP_Other, GP_SunShadow, GP_LightShadow, GP_Far, GP_Terrain, GP_Plants, GP_Structures, GP_Water,
 			GP_Atmosphere, GP_Scene, GP_Hud, GP_Backdrop, GP_Suns, GP_Nebula, GP_CloudMarch, GP_CloudTemporal, GP_CloudComposite,
-			GP_CloudGlare, GP_CloudShadow, GP_AirScatter, GP_CloudHaze, GP_AtmScatter, GP_FarGlobe, GP_AtmCopy, GP_Count };
+			GP_CloudGlare, GP_CloudShadow, GP_AirScatter, GP_CloudHaze, GP_AtmScatter, GP_FarGlobe, GP_AtmCopy, GP_ExpPost,
+			GP_ExpSky, GP_ExpSkyBake, GP_ExpParticles, GP_ExpAtmo, GP_ExpGlobe, GP_ExpCloudBake, GP_ExpGiant, GP_ExpRing,
+			GP_Count };
 	enum CpuPhase { CP_Sync, CP_Anim, CP_Lock, CP_Create, CP_Shadow, CP_Scene, CP_Portrait, CP_Count };
 
 	static void BeginFrame(AuOpenGLFunctions& GLf);
@@ -228,7 +230,7 @@ public:
 	static QString TakeGpuReport();
 
 	enum CpuDetail { CD_TerrainUpload, CD_PlantUpload, CD_UploadDeferred, CD_FloraTexture, CD_ShaderRebuild, CD_TrashDelete,
-			CD_SyncLockWait, CD_GlobeCreate, CD_PlantSync, CD_ViewSmooth, CD_Count };
+			CD_SyncLockWait, CD_GlobeCreate, CD_PlantSync, CD_ViewSmooth, CD_ExpSkyBake, CD_ExpShell, CD_ExpRingBake, CD_Count };
 	static void AddDetail(int detail, qint64 ns);
 	static void AddSyncItem(const char* kind, const char* atomClass, qint64 ns);
 	static void AddPacedWait(qint64 ns);
@@ -767,6 +769,7 @@ public:
 class AUGL_DLL AuGLSLShader
 {
 	static bool							s_PerPixelLighting;
+	static bool							s_ExpGraphics;
 	static float						s_PerPixelSkinGloss;
 	static float						s_PerPixelClothGloss;
 	static float						s_PerPixelHairGloss;
@@ -796,6 +799,11 @@ public:
 
 	static void SetPerPixelLighting(bool on);
 	static bool PerPixelLighting();
+
+	static void SetExpGraphics(bool on);
+	static bool ExpGraphics();
+	static void SetExpInterior(bool on);
+	static bool ExpInterior();
 
 	static void SetPerPixelSkinGloss(float gloss);
 	static float PerPixelSkinGloss();
@@ -965,6 +973,7 @@ private:
 
 public:
 	AuGLSLProgram();
+	void SendExpInterior(bool on) const;
 	virtual ~AuGLSLProgram();
 
 	// Loads and compiles all shaders. Links the shader program. Resolves attribute locations.

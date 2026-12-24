@@ -515,6 +515,7 @@ private:
 
 	int									m_DrawBody;				// 0=no, 1=yes, 2=headless
 	int									m_DrawClouds;			// 0=no, 1=thin, 2=thick, 3=thickest
+	static bool							s_ClassicGraphics;
 	int									m_CloudMode;
 	int									m_CloudVolumeScale;
 	bool								m_DrawGun;
@@ -1781,9 +1782,19 @@ public:
 		return m_DrawClouds;
 	}
 
+	static void SetClassicGraphics(bool on)
+	{
+		s_ClassicGraphics = on;
+	}
+
+	static bool ClassicGraphics()
+	{
+		return s_ClassicGraphics;
+	}
+
 	inline int CloudMode() const
 	{
-		return m_CloudMode;
+		return s_ClassicGraphics ? 0 : m_CloudMode;
 	}
 
 	inline int CloudVolumeScale() const
@@ -1843,7 +1854,7 @@ public:
 
 	inline bool UseClassicLoadingAnimation() const
 	{
-		return m_UseClassicLoadingAnimation;
+		return s_ClassicGraphics || m_UseClassicLoadingAnimation;
 	}
 
 	static inline const char* PerPixelLightingKey()	{ return "/Settings/PerPixelLighting"; }
@@ -1893,17 +1904,17 @@ public:
 
 	inline bool NewFlora() const
 	{
-		return m_NewFlora;
+		return !s_ClassicGraphics && m_NewFlora;
 	}
 
 	inline bool TerrainBlending() const
 	{
-		return m_TerrainBlending;
+		return !s_ClassicGraphics && m_TerrainBlending;
 	}
 
 	inline bool ClassicGroundTextures() const
 	{
-		return m_ClassicGroundTextures;
+		return s_ClassicGraphics || m_ClassicGroundTextures;
 	}
 
 	inline bool MipmapGroundTextures() const

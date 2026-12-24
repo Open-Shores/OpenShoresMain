@@ -389,6 +389,7 @@ void DaItem::RenderItem(const AuMatrix4x4& projection, AuAtomRenderInfo& ari, Au
 	float ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB;
 	bool sunsBlocked;
 	SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(), sunsBlocked);
+	AuGLSLShader::SetExpInterior(IsInsideCapsule());
 	AuPoint ambientUp = model.ProjectVector(GravityNormal());
 
 	// Flower pot wants wind vector in eye space.
@@ -474,6 +475,7 @@ void DaItem::RenderLast(const AuMatrix4x4& projection, AuAtomRenderInfo& ari, Au
 	float ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB;
 	bool sunsBlocked;
 	SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(), sunsBlocked);
+	AuGLSLShader::SetExpInterior(IsInsideCapsule());
 	const AuMatrix4x4& model = rmod.Matrix(Id());
 	AuPoint ambientUp = model.ProjectVector(GravityNormal());
 

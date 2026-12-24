@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -328,6 +329,9 @@ vec3 computeLighting(LightSources light,
 
 	vec3 color = vec3(ambient,ambient,ambient) + diffuseSum;
 
+#ifdef EXP_LIGHT
+	color = expLightLocal(color, vec3(ambient), N, upVec);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 

@@ -44,6 +44,8 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include "auvolclouds.h"
+#include "auexpatmo.h"
+#include "auexppost.h"
 
 QString AuDayNightCycleText(const DaWorld* world);
 
@@ -1198,12 +1200,47 @@ void DaWorldGasGiant::RenderLast(const AuMatrix4x4& projection, AuAtomRenderInfo
 // Render the globe.
 // Lights have already been set up.
 // View and World transforms have already been set up.
+static bool ExpGiantOn()
+{
+	static AuTimedSetting s_ExpGiant("/Settings/ExpGiant", 0);
+	return s_ExpGiant.Value() >= 1;
+}
+
+static bool ExpGiantAirOn(AuGLEffects& re)
+{
+	static AuTimedSetting s_ExpAtmosphere("/Settings/ExpAtmosphere", 2);
+	if(!ExpGiantOn() || !AuGLSLShader::ExpGraphics() || !AuExpPost::FrameActive() || s_ExpAtmosphere.Value() < 1)
+		return false;
+	if(AuVolClouds::AtmMode() < 0)
+		AuVolClouds::SetAtmMode(g_Au.Settings().readNumEntry("/Settings/AtmosphereMode", 1));
+	return AuVolClouds::AtmMode() == 1 && AuExpAtmo::Ready(re);
+}
+
+static void ExpGiantFill(AuExpAtmWorld& w, double sea, double top, int density, int type, ORBITZONE zone, const QColor& air)
+{
+	w.seaRadius = sea;
+	w.atmRadius = top;
+	w.densityByte = density;
+	w.atmType = type;
+	w.giant = true;
+	w.frigid = zone == OZONE_Frigid;
+	w.inferno = zone == OZONE_Inferno;
+	w.air[0] = (float)air.redF();
+	w.air[1] = (float)air.greenF();
+	w.air[2] = (float)air.blueF();
+}
+
 void DaWorldGasGiant::FillVolGiant(AuVolGiant& giant, float ambientLight) const
 {
+	giant.expBody = ExpGiantOn();
+	giant.key = Id().GetID();
+	giant.expAir = 0;
 	int row = Id().GetID()%32;
 	giant.flip = (row&1) != 0;
 	row = row/2*256;
 	giant.tex = s_TexGasGiant;
+	giant.meshLon = LongitudeDivisions()/2;
+	giant.meshLat = LatitudeDivisions()/2;
 	giant.tile[0] = 1.f - (row + 256 - .5f)/4096.f;
 	giant.tile[1] = 1.f - (row + .5f)/4096.f;
 	giant.seed = (float)(Id().GetID()%1009)/1009.f;
@@ -1242,6 +1279,8 @@ void DaWorldGasGiant::FillVolGiant(AuVolGiant& giant, float ambientLight) const
 
 void DaWorldGasGiant::RenderGlobe(const AuMatrix4x4& projection, const AuMatrix4x4& model, AuGLEffects& re, float ambientLight)
 {
+	if(AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive())
+		ambientLight *= .1f;
 	if(!m_NearGlobe.VAO())
 		CreateGasGiantModel(re);
 
@@ -1254,6 +1293,13 @@ void DaWorldGasGiant::RenderGlobe(const AuMatrix4x4& projection, const AuMatrix4
 	{
 		AuVolGiant giant;
 		FillVolGiant(giant, ambientLight);
+		AuExpAtmWorld expAir;
+		if(ExpGiantAirOn(re))
+		{
+			ExpGiantFill(expAir, SeaLevelRadius(), SeaLevelRadius() + AtmosphereTopGasGiantMSL(), m_byAtmDensity,
+					(int)AtmosphereType(), OrbitZone(), AtmosphereColor());
+			giant.expAir = &expAir;
+		}
 		if(re.VolClouds()->DrawGiant(giant, m_NearGlobe, projection, model))
 			return;
 	}
@@ -1338,6 +1384,21 @@ void DaWorldGasGiant::RenderAtmosphere(const AuMatrix4x4& projection, const AuMa
 		{
 			if(viewerContext == 2)
 				RenderGlobe(projection, model, re, MIN(atmIllumination, .12f));
+			if(ExpGiantAirOn(re))
+			{
+				static AuTimedSetting s_ExpAtmosphere("/Settings/ExpAtmosphere", 2);
+				AuExpAtmWorld w;
+				ExpGiantFill(w, SeaLevelRadius(), SeaLevelRadius() + AtmosphereTopGasGiantMSL(), m_byAtmDensity,
+						(int)AtmosphereType(), OrbitZone(), AtmosphereColor());
+				AuVolAtm atm;
+				atm.seaRadius = (float)w.seaRadius;
+				atm.atmRadius = (float)w.atmRadius;
+				atm.density = 1.f;
+				atm.air[0] = w.air[0];
+				atm.air[1] = w.air[1];
+				atm.air[2] = w.air[2];
+				re.VolClouds()->DrawExpAtmosphere(atm, w, projection, model, s_ExpAtmosphere.Value() == 2);
+			}
 			return;
 		}
 	}

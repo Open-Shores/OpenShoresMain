@@ -12,6 +12,7 @@
 #include "aucombat.h"
 #include "aucommpacket.h"
 #include "aueffect.h"
+#include "auexpatmo.h"
 #include "augleffects.h"
 #include "auglobal.h"
 #include "auitem.h"
@@ -7686,6 +7687,8 @@ void DaAtom::SceneRenderParameters(const DaAtom* sceneAtom, float& ambientR, flo
 		// We are both inside the same capsule.
 		QColor colAtm(255,253,250);
 		fogDensity = sceneAtom->AirDensity()/1000.f;
+		if(AuGLSLShader::ExpGraphics() && AuExpAtmo::AirActive())
+			fogDensity = 0;
 		fogR = colAtm.redF() * ambientR;
 		fogG = colAtm.greenF() * ambientG;
 		fogB = colAtm.blueF() * ambientB;

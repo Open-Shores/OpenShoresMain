@@ -2857,6 +2857,8 @@ void AuGlobal::SetDrawClouds(int drawClouds)
 	m_Settings.writeEntry("/Settings/DrawClouds", m_DrawClouds);
 }
 
+bool AuGlobal::s_ClassicGraphics = false;
+
 void AuGlobal::SetCloudMode(int cloudMode)
 {
 	m_CloudMode = cloudMode == 1 ? 1 : 0;

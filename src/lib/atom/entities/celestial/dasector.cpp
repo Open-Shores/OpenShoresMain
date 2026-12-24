@@ -18,6 +18,9 @@
 #include "dagalaxy.h"
 #include "daperson.h"
 #include "dasolarsystem.h"
+#include "dastar.h"
+#include "auexppost.h"
+#include "auexpsky.h"
 #include "daworldll.h"
 #include "dgdata.h"
 #include <QSqlError>
@@ -556,6 +559,55 @@ DaSolarSystem* DaSector::FindClosestSolarSystemInRegion(const AuPoint &fLoc, con
 	return pBest;
 }
 
+static void StartExpSky(auNebula* neb, AuAtomRenderInfo& ari)
+{
+	static AuTimedSetting s_ExpSkySize("/Settings/ExpSkySize", 1024);
+	AuExpSkyInput in;
+	in.galaxyCount = MIN(neb->m_vStars.size(), MIN(neb->m_ExpLookRgba.size(), neb->m_ExpLookZ.size()));
+	in.galaxyChunk = [neb](int first, int n, QVector<float>& out)
+	{
+		for(int i=first; i<first + n; i++)
+		{
+			const AuPoint& p = neb->m_vStars.at(i).pos;
+			QColor c = QColor::fromRgba(neb->m_ExpLookRgba.at(i));
+			out << p.x << p.y << p.z << c.redF() << c.greenF() << c.blueF() << c.valueF() << c.alphaF()
+					<< neb->m_ExpLookZ.at(i);
+		}
+	};
+	for(QVector<AuPoint>::const_iterator ui = neb->m_vUniStars.constBegin(); ui != neb->m_vUniStars.constEnd(); ui++)
+		in.uniStars << (*ui).x << (*ui).y << (*ui).z;
+	in.nebulaCount = neb->m_iParticles > 0 ? neb->m_vNebula.size() : 0;
+	in.nebulaChunk = [neb](int first, int n, QVector<float>& out)
+	{
+		for(int ni=first; ni<first + n; ni++)
+		{
+			const AuPoint& np = neb->m_vNebula.at(ni).pos;
+			out << np.x << np.y << np.z << neb->m_vNebula.at(ni).r << neb->m_vNebula.at(ni).g << neb->m_vNebula.at(ni).b;
+		}
+	};
+	AuPoint nebTrans = neb->m_Center - neb->m_ExpPos;
+	in.trans = QVector3D(nebTrans.x, nebTrans.y, nebTrans.z);
+	in.sector = QVector3D(neb->m_ExpPos.x, neb->m_ExpPos.y, neb->m_ExpPos.z);
+	in.coreRadPc = neb->m_CoreRadPc;
+	in.galaxyRadPc = neb->m_GalaxyRadPc;
+	in.seed = (quint32)neb->m_Seed;
+	int pane = s_ExpSkySize.Value();
+	in.pane = MAX(MIN(2048, pane), 512);
+	in.smokeTex = ari.re->CreateTextureFromBitmap(STATIC_TEXTURE_ID, "StarGlow", ":data/smoketransparent.png",
+			GL_LINEAR, GL_LINEAR, false, 2);
+	in.nebulaTex = neb->m_iParticles > 0
+			? ari.re->CreateTextureFromBitmap(STATIC_TEXTURE_ID, "Ring", ":data/txAsteroids.png") : 0;
+	in.hasNebula = neb->m_iParticles > 0;
+	in.nebulaColor = neb->m_iColor;
+	in.nebulaReverse = neb->m_bReverseColor;
+	in.nebulaType = neb->m_Type;
+	in.nebulaMode = auNebula::NebulaMode();
+	in.nebulaQuality = auNebula::NebulaQuality();
+	if(!neb->m_ExpSky)
+		neb->m_ExpSky = new AuExpSky(*ari.re);
+	neb->m_ExpSky->Start(in);
+}
+
 // Renders the atom as the environment for a subatom who is rendering the scene.
 // View transformation has already been set up.
 void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x4& farProjection, const AuMatrix4x4& model,
@@ -642,7 +694,7 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 	{
 		int nebulaMode = g_Au.Settings().readNumEntry("/Settings/NebulaMode", 1);
 		int nebulaQuality = g_Au.Settings().readNumEntry("/Settings/NebulaQuality", 1);
-		auNebula::SetSkySettings(nebulaMode, nebulaQuality);
+		auNebula::SetSkySettings(AuVolClouds::Classic() ? 0 : nebulaMode, nebulaQuality);
 		AuVolClouds::SetNebulaMode(nebulaMode);
 		AuVolClouds::SetNebulaQuality(nebulaQuality);
 	}
@@ -654,6 +706,8 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 		delete m_Nebula;
 		m_Nebula = 0;
 	}
+	AuExpSky* expSky = 0;
+	bool expShown = false;
 	if(!m_Nebula)
 	{
 		//qDebug() << "DaSector::RenderEnvironment" << Id() << Name() << "creating sky box";
@@ -718,6 +772,9 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 
 		// Now setup stars
 		m_Nebula->m_vStars.clear();
+		bool expGraphics = AuGLSLShader::ExpGraphics();
+		m_Nebula->m_ExpLookRgba.clear();
+		m_Nebula->m_ExpLookZ.clear();
 
 		// Get Sector location in Sector Coordinates
 		sectorLoc /= 10.;									// Convert to a "sector" location.
@@ -739,6 +796,9 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 					{
 						double sdist = (nbsec - sectorLoc).Length() + 1;	// Distance from my sector, in sectors.
 						int iStars = (int)ceil(fDensity*50 / (sdist*8));
+						QColor expColor;
+						if(expGraphics)
+							expColor = pg->Color(nbsec*10);
 						for(int i=0; i<iStars; i++)
 						{
 							float fX = dice.RandomMinMax(-step, step);
@@ -747,6 +807,11 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 							galParticle nuParticle;
 							nuParticle.pos = nbsec + AuPoint(fX, fY, fZ) - sectorLoc;
 							m_Nebula->m_vStars.append(nuParticle);
+							if(expGraphics)
+							{
+								m_Nebula->m_ExpLookRgba.append(expColor.rgba());
+								m_Nebula->m_ExpLookZ.append((float)((nbsec.z + fZ)*10.));
+							}
 						}
 					}
 				}
@@ -759,13 +824,26 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 		sectorLoc += solarLoc;		// Add solar location offset to sector location. Result in "sector" coordinates (10x pc).
 
 		m_Nebula->CreateSkyBox(ari, sectorLoc, g_Au.SkyBoxPaneSize(), g_Au.SkyBoxMipMap());
+		if(expGraphics && !m_Nebula->m_ExpLookRgba.isEmpty())
+		{
+			m_Nebula->m_ExpPos = sectorLoc;
+			StartExpSky(m_Nebula, ari);
+		}
 	}
 	else
 	{
 		m_Nebula->ContinueSkyBox(ari);
 		//qDebug() << "DaSector::RenderEnvironment" << Id() << Name() << "rendering sky box";
-		if(opacity && g_Au.DrawSkyBox())
-			m_Nebula->RenderSkyBox(*ari.re, farProjection, tmodel, opacity);	// The sky box is visible, at least a little bit.
+		expSky = AuGLSLShader::ExpGraphics() ? m_Nebula->m_ExpSky : 0;
+		if(expSky && expSky->Idle() && !m_Nebula->m_ExpLookRgba.isEmpty())
+			StartExpSky(m_Nebula, ari);
+		if(expSky)
+			expSky->Continue();
+		expShown = expSky && expSky->Ready() && AuExpPost::FrameActive();
+		if(opacity && g_Au.DrawSkyBox() && (!expShown || expSky->Fade() < 1.f))
+			m_Nebula->RenderSkyBox(*ari.re, farProjection, tmodel, opacity);
+		if(opacity && g_Au.DrawSkyBox() && expShown)
+			expSky->Draw(farProjection, tmodel, opacity);	// The sky box is visible, at least a little bit.
 
 		// Calculate nebula cloud density. This is the density of the cloudy nebula effect painted in the scene.
 		float cloudDensity;
@@ -944,7 +1022,22 @@ void DaSector::RenderEnvironment(const AuMatrix4x4& projection, const AuMatrix4x
 	}
 
 	// Now draw stars.
-	if(opacity)
+	if(opacity && expShown)
+	{
+		QVector<float> expNear;
+		for(DqAtomLocArray::const_iterator sti = m_aStars.begin(); sti != m_aStars.end(); sti++)
+		{
+			if((*sti).m_pA == pss)
+				continue;
+			AuPoint relLoc = (*sti).m_fLocation - fSceneLoc;
+			const DaStar* star = ((const DaSolarSystem*)((*sti).m_pA))->FindPrimaryStar();
+			const int tempK = star ? (int)star->SurfaceTempK() : 0;
+			expNear << relLoc.x << relLoc.y << relLoc.z << AuExpSky::NearFlux(star ? star->Radius() : 0., tempK, star != 0)
+					<< AuExpSky::TempCoordinate(tempK > 0 ? (float)tempK : 5780.f);
+		}
+		expSky->DrawNear(farProjection, tmodel, opacity, expNear);
+	}
+	else if(opacity)
 	{
 		QMultiMap<float, AuPoint> stars;	// key is glPointSize parameter.
 		for(DqAtomLocArray::const_iterator sti = m_aStars.begin(); sti != m_aStars.end(); sti++)

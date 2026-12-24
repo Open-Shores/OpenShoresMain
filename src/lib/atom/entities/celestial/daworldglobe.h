@@ -13,6 +13,7 @@
 #include "daworldsphere.h"
 class AuWxStorms;
 struct AuVolCloudWorld;
+struct AuExpSurf;
 struct AuVolWx;
 
 class Au3dsGLSLModelInstance;
@@ -1067,6 +1068,7 @@ protected:
 	void VolCloudsRelease(AuGLEffects& re);
 	void VolCloudStormWork(double viewDistance);
 	void VolCloudFill(AuVolCloudWorld& w, AuGLEffects& re, const AuMatrix4x4& model, bool scatter) const;
+	bool ExpSurfFill(AuExpSurf& s) const;
 	void VolWxFill(AuVolWx& fx, AuGLEffects& re, const AuMatrix4x4& model, const AuVolCloudWorld& w, bool inside);
 	void RenderAtmosphere(const AuMatrix4x4& projection, const AuMatrix4x4& model, AuGLEffects& re, AuGLModelMaker& mm,
 			int viewerContext, double viewerAlt, bool clouds, float atmIllumination, float atmOpacity);

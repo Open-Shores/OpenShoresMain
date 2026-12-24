@@ -7,6 +7,8 @@
 
 #include "daunit.h"
 #include "auvolclouds.h"
+#include "auexpparticles.h"
+#include "auexppost.h"
 //
 #include "auatomrenderinfo.h"
 #include "aucommpacket.h"
@@ -1706,6 +1708,8 @@ void DaUnit::RenderNebula(const AuMatrix4x4& projection, const AuMatrix4x4& mode
 void DaUnit::RenderGravel(const AuMatrix4x4& projection, const AuMatrix4x4& model, AuAtomRenderInfo& ari)
 {
 	if(!g_Au.DrawSpecks())
+		return;
+	if(AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive() && AuExpParticles::Usable())
 		return;
 
 	const DaSector* sector = FindParentSector();

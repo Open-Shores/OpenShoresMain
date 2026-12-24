@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OpenShores
 
 #version 150
+#ExpLight
 
 #define MAX_SHADOW_BODIES 8
 
@@ -16,6 +17,7 @@ uniform float							ringOuter;
 uniform vec3							eyeLocal;
 uniform vec3							airColor;
 uniform float							ambient;
+uniform float							emitK;
 uniform vec3							sunPos[3];
 uniform vec3							sunCol[3];
 uniform float							sunAtten[3];
@@ -213,6 +215,10 @@ void main()
 	base = mix(base, familyColor(vec3(.95, .92, .88)), highCover);
 
 	vec3 lit = vec3(ambient);
+#ifdef EXP_LIGHT
+	if(expLightD.x > 0.)
+		lit = expEncode(expSkyLocal(n));
+#endif
 	float sunUp = -1.;
 	vec3 glow = vec3(0.);
 	for(int i=0; i<3; i++)
@@ -225,9 +231,14 @@ void main()
 		float over = dot(L, n);
 		sunUp = max(sunUp, over);
 		float open = ringShade(vertPos, L)*sunUnshadowed(vertPos, sunPos[i], sunSize[i]);
+#ifdef EXP_LIGHT
+		if(expLightD.x > 0.)
+			lit += sunCol[i]*smoothstep(-.06, .9, over)*1.15*open*min(1./max(sunAtten[i]*d*d, 1e-30), expLightD.z);
+		else
+#endif
 		lit += sunCol[i]*smoothstep(-.06, .9, over)*1.15*open/(sunAtten[i]*d*d);
 		float back = pow(max(dot(-V, L), 0.), 2.)*pow(1. - mu, 1.5);
-		glow += (mix(airColor, sunCol[i], .55) + vec3(.1))*back*smoothstep(-.45, .1, over)*2.6*open;
+		glow += (mix(airColor, sunCol[i], .55) + vec3(.1))*back*smoothstep(-.45, .1, over)*2.6*open*emitK;
 	}
 	vec3 color = base*min(lit, vec3(1.15))*(.5 + .5*pow(mu, .42));
 
@@ -238,14 +249,14 @@ void main()
 	color += vec3(1., .44, .18)*exp(-sunUp*sunUp/.014)*(.1 + depthPath*.34);
 
 	if(ringOuter > 0.)
-		color += base*sunCol[0]*.1*night*(1. - abs(n.z))*(1. - abs(n.z));
+		color += base*sunCol[0]*.1*night*(1. - abs(n.z))*(1. - abs(n.z))*emitK;
 	if(family == 2)
-		color += vec3(.95, .3, .08)*base*night*(.5 + .9*layeredNoise(n*9. + seed*7.));
+		color += vec3(.95, .3, .08)*base*night*(.5 + .9*layeredNoise(n*9. + seed*7.))*emitK;
 
 	float oval = abs(abs(lat) - (1.16 + sin(lon*3. + seed*9.)*.03));
 	float curtain = .55 + .75*valueNoise(vec3(cos(lon)*14., sin(lon)*14., spinTime*.08));
 	vec3 auroraCol = family == 1 ? vec3(.4, .55, 1.) : family == 4 ? vec3(.9, .3, .85) : vec3(.25, 1., .55);
-	color += auroraCol*exp(-oval*oval/.0016)*curtain*(.16 + night*.75);
+	color += auroraCol*exp(-oval*oval/.0016)*curtain*(.16 + night*.75)*emitK;
 
 	if(storm > .05)
 	{

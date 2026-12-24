@@ -2528,6 +2528,7 @@ void DaCreature::RenderEnvironmentObject(const AuMatrix4x4& projection, AuAtomRe
 		bool sunsBlocked;
 		SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(),
 				sunsBlocked);
+		AuGLSLShader::SetExpInterior(IsInsideCapsule());
 		float sunLevel = GradualLight(ambientR, ambientG, ambientB, sunsBlocked);
 		ari.re->SetAmbientLight(ambientR, ambientG, ambientB, 1);
 		ari.re->SetFog(fogR, fogG, fogB, fogDensity);
@@ -2999,6 +3000,7 @@ void DaCreature::RenderItemInHand(const AuMatrix4x4& projection, const AuMatrix4
 		bool sunsBlocked;
 		SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(),
 				sunsBlocked);
+		AuGLSLShader::SetExpInterior(IsInsideCapsule());
 		float sunLevel = GradualLight(ambientR, ambientG, ambientB, sunsBlocked);
 		AuPoint ambientUp = tThis.ProjectVector(GravityNormal());
 
@@ -3117,6 +3119,7 @@ void DaCreature::RenderLast(const AuMatrix4x4& projection, AuAtomRenderInfo& ari
 		bool sunsBlocked;
 		SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(),
 				sunsBlocked);
+		AuGLSLShader::SetExpInterior(IsInsideCapsule());
 		float sunLevel = GradualLight(ambientR, ambientG, ambientB, sunsBlocked);
 		ari.re->SetAmbientLight(ambientR, ambientG, ambientB, 1);
 		ari.re->SetFog(fogR, fogG, fogB, fogDensity);
@@ -3232,6 +3235,7 @@ void DaCreature::RenderScene(const AuMatrix4x4& projection, const AuMatrix4x4& f
 		float ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB;
 		bool sunsBlocked;
 		SceneRenderParameters(this, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(), sunsBlocked);
+		AuGLSLShader::SetExpInterior(IsInsideCapsule());
 		ari.re->SetAmbientLight(ambientR, ambientG, ambientB, 1);
 		ari.re->SetFog(fogR, fogG, fogB, fogDensity);
 

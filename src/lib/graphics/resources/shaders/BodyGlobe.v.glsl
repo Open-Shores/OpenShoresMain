@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifndef PER_PIXEL_LIGHTING
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
@@ -185,6 +186,9 @@ vec3 computeLighting(LightSources light,
 	vec3 color = ambient + diffuseSum + specularSum;
 
 	// Clamp color values
+#ifdef EXP_LIGHT
+	color = expLight(color, ambient, N);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 #endif
@@ -262,7 +266,11 @@ void main()
 	vertLitN = eyeN.xyz;
 #else
 	vertColor = vec4(computeLighting(light, texCoordShineTopface.z, gl_Position.xyz, eyeN.xyz), glowAlpha.a);
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(glowAlpha.rgb), vec3(1.5, 1.5, 1.5));
+#else
 	vertColor.rgb = min(vertColor.rgb + glowAlpha.rgb, vec3(1.5, 1.5, 1.5));
+#endif
 #endif
 
 	vertCloakP = vec4((cloakEye * gl_Position).xyz, 1. - abs(dot(eyeN.xyz, -gl_Position.xyz/max(length(gl_Position.xyz), 1e-6))));

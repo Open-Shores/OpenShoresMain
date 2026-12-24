@@ -18,6 +18,7 @@ uniform vec2							depthP;
 uniform float							airTopR;
 uniform float							airFromOn;
 uniform vec3							airFromRel;
+uniform float							airOff;
 uniform vec3							lutUp;
 uniform vec3							lutE;
 uniform vec3							lutN;
@@ -45,6 +46,13 @@ vec3 airSkyDir(vec3 o, vec3 d)
 
 void main()
 {
+	if(airOff > .5)
+	{
+		vec3 src0 = texture(texScene, vertUV).rgb;
+		float blue0 = texelFetch(texBlue, ivec2(gl_FragCoord.xy) & 63, 0).r;
+		fragColor = vec4(mix(src0, airOccluded(src0, vertUV), airStrength) + (blue0 - .5)/255., 1.);
+		return;
+	}
 	const float HALF_PI = 1.5707963;
 	vec3 d = normalize(camF + camR*(vertUV.x*2. - 1.)*tanHalf.x + camU*(vertUV.y*2. - 1.)*tanHalf.y);
 	float z = texture(texDepth, vertUV).r;

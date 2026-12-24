@@ -634,6 +634,7 @@ inline QPoint ViewportToPixel(const QWidget* w, const QPointF& viewPoint)
 // AuGLEffects - Manages AuGLTexture objects and GLSL shaders.
 
 class AuVolClouds;
+class AuExpPost;
 
 class AUGL_DLL AuGLEffects : public AuOpenGLFunctions
 {
@@ -654,6 +655,7 @@ private:
 	AuGLVAO								m_CrosshairDot;			// For rendering crosshair.
 	AuGLSL								m_GLSL;					// Contains all GLSL shaders.
 	AuVolClouds*						m_VolClouds;
+	AuExpPost*							m_ExpPost;
 	bool								m_VolCloudView;
 	AuGLVAO								m_HeadingVAO;			// For rendering heading tape on HUD.
 	AuGLVAO								m_HUDBaseVAO;			// For rendering HUD.
@@ -1079,6 +1081,7 @@ public:
 
 	AuVolClouds* VolClouds();
 	void ReleaseVolClouds();
+	AuExpPost* ExpPost();
 
 	inline bool VolCloudView() const
 	{

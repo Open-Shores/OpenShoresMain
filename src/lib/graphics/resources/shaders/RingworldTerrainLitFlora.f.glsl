@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -344,6 +345,12 @@ vec3 computeLighting(LightSources light,
 
 	vec3 color = vec3(ambient,ambient,ambient) + diffuseSum + cityAmbient;
 
+#ifdef EXP_LIGHT
+	vec3 expUp = light.sun0.enabled && light.sun0.shadowCount > 0. ? light.sun0.position - P
+			: light.sun1.enabled && light.sun1.shadowCount > 0. ? light.sun1.position - P
+			: light.sun2.enabled && light.sun2.shadowCount > 0. ? light.sun2.position - P : vec3(0., 0., 1.);
+	color = expLightLocal(color, vec3(ambient), N, expUp*vec3(1., 0., 1.));
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 

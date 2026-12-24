@@ -10,6 +10,9 @@
 #include "auatomrenderinfo.h"
 #include "audice.h"
 #include "augleffects.h"
+#include "auexpatmo.h"
+#include "auexpparticles.h"
+#include "auexppost.h"
 #include "auglobal.h"
 #include "aunoise.h"
 #include "auParticleSystem.h"
@@ -1272,7 +1275,117 @@ static void SetShadowBodies(const DaAtom& system, const AuMatrix4x4& model, cons
 	re.GLSL().SetShadowBodies(picked, bodies);
 }
 
+static void ExpSkyBodies(const DaAtom& system, const AuMatrix4x4& model, const QList<AuGLSun>& suns)
+{
+	const int maxCandidates = 64;
+	AuShadowCandidate candidates[maxCandidates];
+	int count = 0;
+	CollectShadowCandidates(system, model, candidates, count, maxCandidates);
+	quint32 eyeKey = AuExpAtmo::EyeWorld();
+	bool eyeFound = false;
+	AuPoint eyeCenter(0, 0, 0);
+	float moons[20];
+	double rank[4] = { 0, 0, 0, 0 };
+	int moonCount = 0;
+	for(int c=0; c<count; c++)
+	{
+		const AuShadowCandidate& body = candidates[c];
+		if(!(body.m_Radius > 0))
+			continue;
+		if(eyeKey && body.m_Id.GetID() == eyeKey)
+		{
+			eyeFound = true;
+			eyeCenter = body.m_Center;
+			continue;
+		}
+		double dist = body.m_Center.Length();
+		if(dist <= body.m_Radius*1.01)
+			continue;
+		double lum = 0;
+		for(QList<AuGLSun>::const_iterator si = suns.cbegin(); si != suns.cend(); si++)
+		{
+			double sx = (*si).m_LocX - body.m_Center.x, sy = (*si).m_LocY - body.m_Center.y;
+			double sz = (*si).m_LocZ - body.m_Center.z;
+			double ds = sqrt(sx*sx + sy*sy + sz*sz);
+			if(!(ds > 0))
+				continue;
+			double light = MIN(1./MAX((double)(*si).m_Attenuation*ds*ds, 1e-30), 1.2)
+					*(.2126*(*si).m_ColorR + .7152*(*si).m_ColorG + .0722*(*si).m_ColorB);
+			double cosPh = -(sx*body.m_Center.x + sy*body.m_Center.y + sz*body.m_Center.z)/(ds*dist);
+			lum += light*.5*(1. + cosPh);
+		}
+		lum *= .3;
+		double score = lum*asin(body.m_Radius/dist);
+		if(!(score > 0))
+			continue;
+		int at = moonCount;
+		while(at > 0 && rank[at - 1] < score)
+			at--;
+		if(at >= 4)
+			continue;
+		int last = moonCount < 4 ? moonCount : 3;
+		for(int i=last; i>at; i--)
+		{
+			rank[i] = rank[i - 1];
+			for(int k=0; k<5; k++)
+				moons[i*5 + k] = moons[(i - 1)*5 + k];
+		}
+		rank[at] = score;
+		moons[at*5] = (float)body.m_Center.x;
+		moons[at*5 + 1] = (float)body.m_Center.y;
+		moons[at*5 + 2] = (float)body.m_Center.z;
+		moons[at*5 + 3] = (float)body.m_Radius;
+		moons[at*5 + 4] = (float)lum;
+		if(moonCount < 4)
+			moonCount++;
+	}
+	AuExpAtmo::SetSkyBodies(eyeFound, eyeCenter, moonCount, moons);
+}
+
+static void ExpRingGround(const DaAtom& system, DaPerson* sceneAtom, const AuMatrix4x4& model, AuGLEffects& re)
+{
+	static AuTimedSetting s_RingLight("/Settings/ExpRingLight", 1);
+	static AuTimedSetting s_ExpAir("/Settings/ExpAtmosphere", 2);
+	const DaWorldRingSection* rs = dynamic_cast<const DaWorldRingSection*>(sceneAtom->FindParentPlanetInEnv());
+	const DaAtom* a = 0;
+	AuMatrix4x4 m;
+	if(rs && s_RingLight.Value() >= 1 && s_ExpAir.Value() >= 1 && AuExpPost::FrameActive() && sceneAtom->IsInAtmosphere()
+			&& !sceneAtom->IsEyeUnderWater())
+	{
+		m = rs->Transform();
+		for(a = rs->Parent(); a && a != &system; a = a->Parent())
+			m = a->Transform()*m;
+	}
+	if(!a)
+	{
+		AuExpAtmo::SetRingGround(re, 0, 0);
+		return;
+	}
+	m = model*m;
+	double ringR = rs->OrbitRadius();
+	AuPoint eye = m.UnProject(re.EyeLocation());
+	AuPoint up = m.ProjectVector(AuPoint(-eye.x, 0., ringR - eye.z));
+	up.Unit();
+	AuExpAtmWorld w;
+	w.seaRadius = ringR;
+	w.atmRadius = ringR + rs->AtmosphereRadius();
+	w.densityByte = qRound(rs->MSLAtmosphereDensity()*100.f);
+	w.atmType = (int)rs->AtmosphereType();
+	w.giant = false;
+	w.frigid = rs->OrbitZone() == OZONE_Frigid;
+	w.inferno = rs->OrbitZone() == OZONE_Inferno;
+	QColor air = rs->AtmosphereColor();
+	w.air[0] = (float)air.redF();
+	w.air[1] = (float)air.greenF();
+	w.air[2] = (float)air.blueF();
+	w.key = rs->Id().GetID();
+	float u[3] = { (float)up.x, (float)up.y, (float)up.z };
+	AuExpAtmo::SetRingGround(re, &w, u);
+}
+
 // Setup light sources for lighting calculations to render a given object.
+void AuGLSLExpLight(AuGLEffects& re);
+
 void DaSolarSystem::SetupLights(DaPerson* sceneAtom, const AuMatrix4x4& model, AuGLEffects& re)
 {
 	// Collect information about all light sources.
@@ -1281,8 +1394,14 @@ void DaSolarSystem::SetupLights(DaPerson* sceneAtom, const AuMatrix4x4& model, A
 	GetRenderLightsRecursive(*sceneAtom, model, suns, lights);
 	SetRenderLights(re, suns, lights, StarLight());	// Starlight is the basis for most ambient lighting.
 
-	if(AuGLSLShader::Shadows() && AuGLSLShader::PerPixelLighting())
+	if((AuGLSLShader::Shadows() && AuGLSLShader::PerPixelLighting()) || AuGLSLShader::ExpGraphics())
 		SetShadowBodies(*this, model, suns, re);
+	if(AuGLSLShader::ExpGraphics())
+		ExpSkyBodies(*this, model, suns);
+	if(AuGLSLShader::ExpGraphics())
+		ExpRingGround(*this, sceneAtom, model, re);
+	if(AuGLSLShader::ExpGraphics())
+		AuGLSLExpLight(re);
 }
 
 float DaSolarSystem::StarLight() const
@@ -2939,6 +3058,8 @@ void DaSolarSystem::RenderEnvironment(const AuMatrix4x4& projection, const AuMat
 		{
 			AuGpuPassScope gpuFar(AuPerfTimers::GP_Backdrop);
 			env->RenderEnvironment(projection, farProjection, model, ari, sceneAtom);
+			if(AuGLSLShader::ExpGraphics())
+				ari.re->ExpPost()->DimSky();
 			AuShroudFog::DrawSky(*ari.re);
 			ari.re->glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 		}
@@ -3061,6 +3182,20 @@ void DaSolarSystem::RenderEnvironment(const AuMatrix4x4& projection, const AuMat
 
 		RenderSc(projection, ari, rmod, sceneAtom, shadSc, shadScFog, shadScGlobe, shadScGlobeFog, shadScRingworld,
 				shadScRingworldFog, PASS_NearBlend);
+	}
+	if(AuGLSLShader::ExpGraphics() && g_Au.DrawSpecks() && !sceneAtom->IsInAtmosphere() && !sceneAtom->IsEyeUnderWater())
+	{
+		const DaWorld* expWorld = dynamic_cast<const DaWorld*>(sceneAtom->Parent());
+		if(!expWorld || !expWorld->IsPlanetoidSize())
+		{
+			static AuTimedSetting s_ExpParticles("/Settings/ExpParticles", 2);
+			static GLuint s_ExpSmoke = 0;
+			if(!s_ExpSmoke)
+				s_ExpSmoke = ari.re->CreateTextureFromBitmap(STATIC_TEXTURE_ID, "StarGlow", ":data/smoketransparent.png",
+						GL_LINEAR, GL_LINEAR, false, 2);
+			AuExpParticles::Draw(*ari.re, projection, tmodel, s_ExpParticles.Value(), s_ExpSmoke,
+					sceneAtom->IsInsideSpacecraft(), ((quintptr)this*31u) ^ (quintptr)sceneAtom->Parent());
+		}
 	}
 	AuShroudFog::DrawLayers(*ari.re, projection);
 	NewModesEnd(ari);

@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifndef PER_PIXEL_LIGHTING
 #SunLight								// Suns, point light sources.
@@ -96,7 +97,11 @@ void main()
 
 	// Make it glow and clamp the final result.
 #ifndef PER_PIXEL_LIGHTING
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(glowAlpha.rgb), vec3(1.5, 1.5, 1.5));
+#else
 	vertColor.rgb = min(vertColor.rgb + glowAlpha.rgb, vec3(1.5, 1.5, 1.5));
+#endif
 #endif
 
 	vertCloakP = vec4((cloakEye * gl_Position).xyz, 1. - abs(dot(eyeN.xyz, -gl_Position.xyz/max(length(gl_Position.xyz), 1e-6))));

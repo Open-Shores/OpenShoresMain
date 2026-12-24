@@ -5,6 +5,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 uniform vec3							fogColor;				// Fog color
 uniform sampler2D						tex;					// Texture.
@@ -18,7 +19,11 @@ void main()
 {
 	fragColor = texture(tex, vertTexCoordFog.xy);
 	float glow = 1-fragColor.a;									// 1-alpha in the near globe texture is a glow factor.
+#ifdef EXP_LIGHT
+	vec3 glowColor = vertColor.rgb + expGlowLocked(vec3(glow,glow,glow));
+#else
 	vec3 glowColor = vertColor.rgb + vec3(glow,glow,glow);		// Brighten incoming vertex color.
+#endif
 	glowColor = min(glowColor, vec3(1,1,1));
 	fragColor.rgb *= glowColor;
 	fragColor.a = 1;

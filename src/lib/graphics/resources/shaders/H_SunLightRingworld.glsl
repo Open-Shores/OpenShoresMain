@@ -315,6 +315,8 @@ void computePointLight(PointLight light,
 	oSpecular = light.color * specular * attenuation * reflectiveness;
 }
 
+#ExpLight
+
 vec3 computeLighting(LightSources light,
 			float shininess,
 			float reflectiveness,
@@ -394,6 +396,9 @@ vec3 computeLighting(LightSources light,
 	vec3 color = ambient + diffuseSum + specularSum;
 
 	// Clamp color values
+#ifdef EXP_LIGHT
+	color = expLightGround(color, ambient, N);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 

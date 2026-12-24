@@ -10,6 +10,8 @@
 #include "auatomrenderinfo.h"
 #include "aucombat.h"
 #include "audice.h"
+#include "auexpatmo.h"
+#include "auexppost.h"
 #include "augleffects.h"
 #include "auglobal.h"
 #include "aunoise.h"
@@ -2486,12 +2488,14 @@ void DaStar::RenderSun(const AuMatrix4x4& projection, const AuMatrix4x4& model, 
 		AuMatrix4x4 mvGlow(mv);
 		mvGlow.Scale(glowScale, glowScale, glowScale);
 		re.GLSL().TextureShader().SetProjectionModelView(projection * mvGlow);
-		re.GLSL().TextureShader().SetColor(ar,ag,ab);
+		float expGlow = AuGLSLShader::ExpGraphics() ? .15f : 1.f;
+		float expCorona = AuGLSLShader::ExpGraphics() ? .35f : 1.f;
+		re.GLSL().TextureShader().SetColor(ar*expGlow, ag*expGlow, ab*expGlow);
 		m_SolarDisk.SelectGL();
 		m_SolarDisk.DrawGL();
 
 		// Add several rotating cloudy sprites that bisect the model, for a gaseous corona effect.
-		re.GLSL().TextureShader().SetColor(r*coronaLevel, g*coronaLevel, b*coronaLevel);
+		re.GLSL().TextureShader().SetColor(r*coronaLevel*expCorona, g*coronaLevel*expCorona, b*coronaLevel*expCorona);
 		for(int i=0; i<4; i++)
 		{
 			re.GLSL().TextureShader().SetTexture(m_TexCorona[i]);
@@ -2527,9 +2531,21 @@ void DaStar::RenderSun(const AuMatrix4x4& projection, const AuMatrix4x4& model, 
 		// Render star sphere model.
 		AuMatrix4x4 mps(model);
 		mps.Rotate(m_SphereRot);
+		if(AuGLSLShader::ExpGraphics())
+		{
+			AuExpPost::SetOccluders(projection, re.GLSL().ShadowBodies(), re.GLSL().ShadowBodyCount());
+			AuExpAtmo::SunRefraction(model.Translation(), Radius(), mps);
+		}
 
 		re.GLSL().TextureShader().SetProjectionModelView(projection * mps);
 		re.GLSL().TextureShader().SetColor(r,g,b);
+		if(AuGLSLShader::ExpGraphics())
+		{
+			float k = AuExpPost::SunDiscGain(Radius(), model.Translation().Length(), projection[5], SurfaceTempK());
+			float top = MAX(MAX(r, g), b), wk = MAX(MIN(.6f, (k - 1.f)*.25f), 0.f);
+			re.GLSL().TextureShader().SetColor((r + (top - r)*wk)*k, (g + (top - g)*wk)*k, (b + (top - b)*wk)*k);
+			AuExpPost::SetSun(projection, model, SurfaceTempK());
+		}
 
 		m_CoreSphere.SelectGL();
 		m_CoreSphere.DrawGL();

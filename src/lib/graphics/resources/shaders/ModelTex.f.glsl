@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -283,6 +284,8 @@ void computePointLight(PointLight light,
 	oSpecular = light.color * specular * attenuation;
 }
 
+#ExpLight
+
 vec3 computeLighting(LightSources light,
 			float shininess,
 			vec3 P,
@@ -346,6 +349,9 @@ vec3 computeLighting(LightSources light,
 
 	vec3 color = ambient + diffuseSum + specularSum;
 
+#ifdef EXP_LIGHT
+	color = expLight(color, ambient, N);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 
@@ -380,7 +386,11 @@ void main()
 		discard;
 
 	vec4 vertColor = vec4(computeLighting(light, vertLitShininess, vertLitP, normalize(vertLitN)), 1) * vertLitScale;
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(glowAlpha.rgb), vec3(1.5, 1.5, 1.5));
+#else
 	vertColor.rgb = min(vertColor.rgb + glowAlpha.rgb, vec3(1.5, 1.5, 1.5));
+#endif
 	fragColor *= vertColor;
 #else
 	fragColor = texture(tex, vertTexCoord) * vertColor;

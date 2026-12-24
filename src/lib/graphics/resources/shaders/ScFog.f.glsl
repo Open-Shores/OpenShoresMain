@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 #SunLight
@@ -86,8 +87,16 @@ void main()
 #ifdef PER_PIXEL_LIGHTING
 	vec4 vertColor = vec4(computeLighting(light, vertLitShininess, vertLitReflectiveness, vertLitP,
 			normalize(vertLitN)), 1) * vertLitScale;
+#ifdef EXP_LIGHT
+	vertColor.rgb = mix(vertColor.rgb, expGlowLocked(vec3(1,1,1)), vertLitGlowSelfIllum.w);
+#else
 	vertColor.rgb = mix(vertColor.rgb, vec3(1,1,1), vertLitGlowSelfIllum.w);
+#endif
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(vertLitGlowSelfIllum.rgb), vec3(1., 1., 1.));
+#else
 	vertColor.rgb = min(vertColor.rgb + vertLitGlowSelfIllum.rgb, vec3(1., 1., 1.));
+#endif
 #endif
 	if(appl == 1)
 	{
@@ -99,7 +108,11 @@ void main()
 		fragColor *= vertColor;
 
 		// Glow
+#ifdef EXP_LIGHT
+		fragColor.rgb = min(fragColor.rgb + expGlowLocked(glowDiscard.rgb), vec3(1., 1., 1.));
+#else
 		fragColor.rgb = min(fragColor.rgb + glowDiscard.rgb, vec3(1., 1., 1.));
+#endif
 	}
 	else if(appl == 2)
 	{
@@ -107,12 +120,20 @@ void main()
 		fragColor *= vertColor;
 
 		// Glow
+#ifdef EXP_LIGHT
+		fragColor.rgb = min(fragColor.rgb + expGlowLocked(glowDiscard.rgb), vec3(1., 1., 1.));
+#else
 		fragColor.rgb = min(fragColor.rgb + glowDiscard.rgb, vec3(1., 1., 1.));
+#endif
 
 		// Blend in the "unlit" effect texture color after light modulation applied.
 		vec4 unlitEffect = texture(texEffect, vertEffCoord.xy);	// Effect texture color.
 		unlitEffect *= vertEffCoord.z;							// Modulate intensity of glowing effect texture.
+#ifdef EXP_LIGHT
+		fragColor.rgb = mix(fragColor.rgb, expGlowLocked(unlitEffect.rgb), unlitEffect.a);
+#else
 		fragColor.rgb = mix(fragColor.rgb, unlitEffect.rgb, unlitEffect.a);
+#endif
 
 		// Bring up the alpha to make the effect bright even on transparent surfaces.
 		fragColor.a = max(unlitEffect.a, fragColor.a);
@@ -123,7 +144,11 @@ void main()
 		fragColor *= vertColor;
 
 		// Glow
+#ifdef EXP_LIGHT
+		fragColor.rgb = min(fragColor.rgb + expGlowLocked(glowDiscard.rgb), vec3(1., 1., 1.));
+#else
 		fragColor.rgb = min(fragColor.rgb + glowDiscard.rgb, vec3(1., 1., 1.));
+#endif
 	}
 
 	// Calculate fog effect on fragment color but do not modify the alpha using fog.

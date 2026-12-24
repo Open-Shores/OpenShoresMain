@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 uniform vec3							fogColor;				// Fog color
 uniform sampler2D						tex;					// Texture.
@@ -194,7 +195,11 @@ void main()
 
 	// Calculate fog effect on fragment color that increases alpha with fog density.
 	// Fog density value is 1 for full fog, 0 for no fog.
+#ifdef EXP_LIGHT
+	fragColor.rgb = min(fragColor.rgb + expGlowLocked(lavaColor*lavaColor*vec3(2.2, 1.6, 1.2)), vec3(1.));
+#else
 	fragColor.rgb = min(fragColor.rgb + lavaColor*lavaColor*vec3(2.2, 1.6, 1.2), vec3(1.));
+#endif
 	fragColor.rgb = mix(fragColor.rgb, fogColor, vertTexCoordFog.z*.75);
 	fragColor.a = 1;
 }

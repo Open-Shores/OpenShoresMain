@@ -462,6 +462,7 @@ void DaWorldRing::RenderRing(const AuMatrix4x4& projection, const AuMatrix4x4& m
 		ring.air[1] = (float)ringAir.greenF();
 		ring.air[2] = (float)ringAir.blueF();
 		ring.ambient = FindParentSolarSystem()->StarLight();
+		ring.airDensity = world->MSLAtmosphereDensity();
 		if(re.VolClouds()->DrawRing(ring, projection, model))
 			return;
 	}

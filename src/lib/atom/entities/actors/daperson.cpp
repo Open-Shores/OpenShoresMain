@@ -1681,6 +1681,7 @@ void DaPerson::RenderLast(const AuMatrix4x4& projection, AuAtomRenderInfo& ari, 
 	float ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB;
 	bool sunsBlocked;
 	SceneRenderParameters(sceneAtom, ambientR, ambientG, ambientB, fogDensity, fogR, fogG, fogB, ari.IsViewTopDown(), sunsBlocked);
+	AuGLSLShader::SetExpInterior(IsInsideCapsule());
 	if(hzSelfLit)
 	{
 		ambientR = ambientG = ambientB = 1.f;

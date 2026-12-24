@@ -13552,6 +13552,7 @@ void DaBd::RenderDesign(const AuMatrix4x4& model, AuAtomRenderInfo& ari, const D
 	// Set current ambient light and fog states.
 	SceneRenderParameters(sceneAtom, m_AV->m_AmbientR, m_AV->m_AmbientG, m_AV->m_AmbientB, m_AV->m_FogDensity, m_AV->m_FogR,
 			m_AV->m_FogG, m_AV->m_FogB, ari.IsViewTopDown(), m_AV->m_SunsBlocked);
+	AuGLSLShader::SetExpInterior(IsInsideCapsule());
 	m_AV->m_AmbientUp = model.ProjectVector(0,0,1);
 	m_AV->m_AmbientUp.Unit();
 	m_AV->m_InsideVisible = insideVisible;
@@ -13667,10 +13668,12 @@ void DaBd::RenderRoomVAOs(QHash<quint16, AuScVAO>& vaos, const AuGLSLScBase& sha
 			curAmbG = ambG;
 			curAmbB = ambB;
 			shader.SetAmbientLight(curAmbR, curAmbG, curAmbB);
+			shader.SendExpInterior(true);
 		}
 
 		(*vi).DrawSc(shader, EffectTextures(), m_AV->m_HullEffectAppl);
 	}
+	shader.SendExpInterior(AuGLSLShader::ExpInterior());
 }
 
 void DaBd::RenderInteriorRoomVAOs(QHash<quint16, AuScVAO>& vaos, AuAtomRenderInfo& ari, const AuGLSLScBase& shader)
@@ -13703,6 +13706,7 @@ void DaBd::RenderInteriorRoomVAOs(QHash<quint16, AuScVAO>& vaos, AuAtomRenderInf
 			curAmbG = ambG;
 			curAmbB = ambB;
 			shader.SetAmbientLight(curAmbR, curAmbG, curAmbB);
+			shader.SendExpInterior(true);
 		}
 
 		(*vi).DrawSc(shader, EffectTextures(), m_AV->m_HullEffectAppl);
@@ -13715,6 +13719,7 @@ void DaBd::RenderInteriorRoomVAOs(QHash<quint16, AuScVAO>& vaos, AuAtomRenderInf
 		if(sun.m_Enabled)
 			shader.SetSunEnabled(sunIndex, true);
 	}
+	shader.SendExpInterior(AuGLSLShader::ExpInterior());
 }
 
 void DaBd::RenderLiftVAOs(QHash<quint16, AuScVAO>& vaos, const AuMatrix4x4& model, AuAtomRenderInfo& ari,
@@ -13760,6 +13765,7 @@ void DaBd::RenderLiftVAOs(QHash<quint16, AuScVAO>& vaos, const AuMatrix4x4& mode
 				curAmbG = ambG;
 				curAmbB = ambB;
 				shader.SetAmbientLight(curAmbR, curAmbG, curAmbB);
+				shader.SendExpInterior(true);
 			}
 
 			(*vi).DrawSc(shader, EffectTextures(), m_AV->m_HullEffectAppl);
@@ -13776,6 +13782,7 @@ void DaBd::RenderLiftVAOs(QHash<quint16, AuScVAO>& vaos, const AuMatrix4x4& mode
 		if(sun.m_Enabled)
 			shader.SetSunEnabled(sunIndex, true);
 	}
+	shader.SendExpInterior(AuGLSLShader::ExpInterior());
 }
 
 void DaBd::RenderDoorVAOs(QHash<quint32, AuScVAO>& vaos, const AuGLSLScBase& shader, quint16 sceneRoom, float extAmbR,
@@ -13826,6 +13833,7 @@ void DaBd::RenderDoorVAOs(QHash<quint32, AuScVAO>& vaos, const AuGLSLScBase& sha
 				curAmbG = ambG;
 				curAmbB = ambB;
 				shader.SetAmbientLight(curAmbR, curAmbG, curAmbB);
+				shader.SendExpInterior(true);
 			}
 
 			(*vi).DrawSc(shader, EffectTextures(), m_AV->m_HullEffectAppl);
@@ -13834,11 +13842,13 @@ void DaBd::RenderDoorVAOs(QHash<quint32, AuScVAO>& vaos, const AuGLSLScBase& sha
 
 		// Restore ambient lighting for exterior.
 		shader.SetAmbientLight(extAmbR, extAmbG, extAmbB);
+		shader.SendExpInterior(AuGLSLShader::ExpInterior());
 	}
 	else
 	{
 		// When scene atom is not aboard, use exterior ambient light for all doors.
 		shader.SetAmbientLight(extAmbR, extAmbG, extAmbB);
+		shader.SendExpInterior(AuGLSLShader::ExpInterior());
 
 		m_DesignLock.lockForRead();
 		for(QHash<quint16, quint8>::const_iterator si = m_AV->m_DoorRenderState.cbegin(); si != m_AV->m_DoorRenderState.cend(); si++)
@@ -13866,6 +13876,7 @@ void DaBd::RenderDoorVAOs(QHash<quint32, AuScVAO>& vaos, const AuGLSLScBase& sha
 		}
 		m_DesignLock.unlock();
 	}
+	shader.SendExpInterior(AuGLSLShader::ExpInterior());
 }
 
 void DaBd::RenderInteriorDoorVAOs(QHash<quint32, AuScVAO>& vaos, AuAtomRenderInfo& ari, const AuGLSLScBase& shader,
@@ -13927,6 +13938,7 @@ void DaBd::RenderInteriorDoorVAOs(QHash<quint32, AuScVAO>& vaos, AuAtomRenderInf
 				curAmbG = ambG;
 				curAmbB = ambB;
 				shader.SetAmbientLight(curAmbR, curAmbG, curAmbB);
+				shader.SendExpInterior(true);
 			}
 
 			(*vi).DrawSc(shader, EffectTextures(), m_AV->m_HullEffectAppl);
@@ -13935,11 +13947,13 @@ void DaBd::RenderInteriorDoorVAOs(QHash<quint32, AuScVAO>& vaos, AuAtomRenderInf
 
 		// Restore ambient lighting for exterior.
 		shader.SetAmbientLight(extAmbR, extAmbG, extAmbB);
+		shader.SendExpInterior(AuGLSLShader::ExpInterior());
 	}
 	else
 	{
 		// When scene atom is not aboard, use exterior ambient light for all doors.
 		shader.SetAmbientLight(extAmbR, extAmbG, extAmbB);
+		shader.SendExpInterior(AuGLSLShader::ExpInterior());
 
 		m_DesignLock.lockForRead();
 		for(QHash<quint16, quint8>::const_iterator si = m_AV->m_DoorRenderState.cbegin(); si != m_AV->m_DoorRenderState.cend(); si++)
@@ -13978,6 +13992,7 @@ void DaBd::RenderInteriorDoorVAOs(QHash<quint32, AuScVAO>& vaos, AuAtomRenderInf
 				shader.SetSunEnabled(sunIndex, true);
 		}
 	}
+	shader.SendExpInterior(AuGLSLShader::ExpInterior());
 }
 
 void DaBd::RenderTurretBaseVAOs(QHash<quint16, AuScVAO>& vaos, const AuMatrix4x4& model, const AuGLSLScBase& shader)

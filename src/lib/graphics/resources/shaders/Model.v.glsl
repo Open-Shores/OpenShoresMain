@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifndef PER_PIXEL_LIGHTING
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
@@ -106,6 +107,8 @@ void computePointLight(PointLight light,
 	oSpecular = light.color * specular * attenuation;
 }
 
+#ExpLight
+
 vec3 computeLighting(LightSources light,
 			float shininess,
 			vec3 P,
@@ -176,6 +179,9 @@ vec3 computeLighting(LightSources light,
 	vec3 color = ambient + diffuseSum + specularSum;
 
 	// Clamp color values
+#ifdef EXP_LIGHT
+	color = expLight(color, ambient, N);
+#endif
 	return clamp(color, vec3(0,0,0), vec3(1,1,1));
 }
 #endif
@@ -216,7 +222,11 @@ void main()
 	vertLitN = eyeN.xyz;
 #else
 	vertColor = vec4(computeLighting(light, normalShine.w, gl_Position.xyz, eyeN.xyz), 1) * color;
+#ifdef EXP_LIGHT
+	vertColor.rgb = min(vertColor.rgb + expGlowLocked(glow), vec3(1.5, 1.5, 1.5));
+#else
 	vertColor.rgb = min(vertColor.rgb + glow, vec3(1.5, 1.5, 1.5));
+#endif
 #endif
 
 	gl_Position = p * gl_Position;

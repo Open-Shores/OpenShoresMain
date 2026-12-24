@@ -187,6 +187,30 @@ struct AuVolRing
 	int									event;
 	float								air[3];
 	float								ambient;
+	float								airDensity;
+
+	AuVolRing()
+	{
+		airDensity = 0;
+	}
+};
+
+struct AuExpAtmWorld;
+
+struct AuExpSurf
+{
+	quint32								key;
+	int									size;
+	float								domain[4];
+	quint32								seed;
+	int									style;
+	float								gain;
+	float								sea[3];
+	bool								water;
+	float								reliefK;
+	bool								airless;
+	bool								frigid;
+	float								seedC;
 };
 
 struct AuVolAtm
@@ -228,6 +252,11 @@ struct AuVolGiant
 	float								seed;
 	float								air[3];
 	float								ambient;
+	int									meshLon;
+	int									meshLat;
+	bool								expBody;
+	quint32								key;
+	const AuExpAtmWorld*				expAir;
 };
 
 struct AuVolWx
@@ -291,6 +320,7 @@ private:
 	static int							s_NebulaQuality;
 	static int							s_WormholeMode;
 	static int							s_WormholeQuality;
+	static bool							s_Classic;
 	static bool							s_WormholeViewerInside;
 	static float						s_LandPeak;
 	AuGLSLVolCloud*						m_Sea;
@@ -443,10 +473,16 @@ private:
 	void SetRing(AuGLSLVolCloud& p, const AuVolCloudWorld& w);
 	void Composite(int lowW, int lowH, float fade, GLint framebuffer, GLuint color, GLuint dist);
 	void BindTexture(AuGLSLVolCloud& p, const char* name, int unit, GLenum target, GLuint tex);
-	bool CopyScene(GLint framebuffer);
+	bool CopyScene(GLint framebuffer, const int* rect=0);
 	void DrawGlare(const AuVolCloudWorld& w);
 	void CreateRock();
 	void SetRingShadow(AuGLSLVolCloud& p, const AuVolCloudWorld& w);
+	int ExpShellStep(const AuVolCloudWorld& w, quint32 worldKey, int shellSize, double dist);
+	int ExpSurfStep(const AuExpSurf& sf, GLuint farTex, double dist);
+	bool ExpRingBake(quint32 id, float seed, int kind, GLuint profile);
+	bool ExpRingSheet(const AuVolRing& r, const AuMatrix4x4& projection, const AuMatrix4x4& model, GLuint profile,
+			float ringTime);
+	bool ExpGiantBody(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix4x4& projection, const AuMatrix4x4& model);
 	GLuint RingProfile(quint32 id, float seed);
 
 public:
@@ -484,6 +520,8 @@ public:
 	static void SetWormholeMode(int mode);
 	static int WormholeQuality();
 	static void SetWormholeQuality(int quality);
+	static void SetClassic(bool on);
+	static bool Classic();
 	static void SetWormholeViewerInside(bool inside);
 	bool DrawWormhole(const AuVolWormhole& w, GLuint art, const AuMatrix4x4& projection, const AuMatrix4x4& model);
 	bool DrawFarFade(GLuint texPlanet, const AuVolAtm& a, float airAmount, float ambient, float fade,
@@ -491,6 +529,14 @@ public:
 	bool DrawFarTint(const AuVolAtm& a, float amount, float ambient, const AuMatrix4x4& projection, const AuMatrix4x4& model);
 	bool DrawRingAtmosphere(const AuVolRingAtm& a, const AuMatrix4x4& projection, const AuMatrix4x4& model);
 	bool DrawAtmosphere(const AuVolAtm& a, const AuMatrix4x4& projection, const AuMatrix4x4& model);
+	bool DrawExpAtmosphere(const AuVolAtm& a, const AuExpAtmWorld& w, const AuMatrix4x4& projection,
+			const AuMatrix4x4& model, bool half);
+	void WarmExpShell(const AuVolCloudWorld& w, quint32 worldKey, int shellSize, double dist, GLuint farTex);
+	static void SetExpSurface(const AuExpSurf* sf);
+	static void ReleaseExpSurfaces(AuGLEffects& re);
+	bool DrawExpGlobe(const AuVolCloudWorld& w, AuGLVAO& sphere, const AuMatrix4x4& projection, const AuMatrix4x4& model,
+			quint32 worldKey, int shellSize, int equatorDivisions, GLuint planetTexture, float atmR, float atmG, float atmB,
+			float atmA, float ambient, bool lava, float fade, bool overlay, const AuExpAtmWorld* air);
 	bool DrawGiantSky(const AuVolGiant& g, const AuMatrix4x4& projection, const AuMatrix4x4& model, float light);
 	bool DrawGiant(const AuVolGiant& g, AuGLVAO& sphere, const AuMatrix4x4& projection, const AuMatrix4x4& model);
 	bool DrawSea(const AuVolSea& s, AuGLVAO& sea, const AuMatrix4x4& projection, const AuMatrix4x4& model);

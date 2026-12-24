@@ -1,5 +1,6 @@
 // Copyright (c) 2026 OpenShores
 
+#ExpLight
 #if __VERSION__ >= 140
 layout(std140) uniform LandBlock
 {
@@ -27,7 +28,11 @@ float landShade(vec3 lit)
 vec3 landFill(vec3 lit, float hemi)
 {
 	float k = landShade(lit);
+#ifdef EXP_LIGHT
+	vec3 c = lit + vec3(landA.z*hemi*k*(1. - expGroundA.w));
+#else
 	vec3 c = lit + vec3(landA.z*hemi*k);
+#endif
 	return c*mix(vec3(1.), landHue.rgb, landHue.a*k);
 }
 

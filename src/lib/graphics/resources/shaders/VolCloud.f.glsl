@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OpenShores
 
 #version 150
+#ExpLight
 
 #VolCloudCommon
 #VolCloudAir
@@ -27,6 +28,7 @@ uniform int								deckSplit;
 uniform int								volSamples;
 uniform int								frameIndex;
 uniform int								flashCount;
+uniform float							expLimb;
 uniform vec4							flashP[8];
 uniform float							flashRadius;
 
@@ -98,6 +100,44 @@ float cloudTap(vec3 p)
 {
 	float hk, sk;
 	return density(p, false, hk, sk);
+}
+
+vec3 expShade(vec3 p, vec3 unit, vec3 d, float den, float hn, float storm, float dayVis)
+{
+	vec3 lit = vec3(0.);
+	for(int k=0; k<lightCount; k++)
+	{
+		vec3 L = normalize(lightPos[k] - p);
+		float vis = lightVis(p, L);
+		if(vis <= 0.)
+			continue;
+		float mu = dot(unit, L);
+		float st = sqrt(max(1. - mu*mu, 1e-6));
+		float a1 = cloudTap(p + L*60.);
+		float tauL = (a1*60. + (k == 0 ? cloudTap(p + L*240.)*180. : a1*120.))*SIGMA*.8;
+		float gs = clamp((a1 - den)*1.5, -.6, .6)*smoothstep(.1, 1.1, den);
+		float base = mu > 0. ? mix(mu, sqrt(mu), .7) : mu;
+		float nl = (mu - gs*st)/sqrt(1. + gs*gs);
+		float rr = max(nl + .3, 0.)/(max(mu, 0.) + .3);
+		rr *= rr;
+		nl = mu > 0. ? base*2.2*rr/(1.2 + rr) : max(nl, 0.)*.5;
+		float sl = mix(clamp(nl, 0., 1.), clamp((nl + .6)/1.6, 0., 1.), .55*smoothstep(0., .25, mu));
+		float thk = smoothstep(0., 1.3, den + tauL);
+		float nu = max(dot(d, L), 0.);
+		float n2 = nu*nu;
+		float beer = max(exp(-tauL), .5*exp(-tauL*.25));
+		float powder = 1. - exp(-2.*(tauL + den));
+		float f = sl*beer*mix(1., powder, .5*(1. - nu))*(1. + .8*n2*n2*n2*(1. - .6*thk))*mix(.3, .88, thk);
+		lit += lightCol[k]*airWarm(airSunT(airOD(p, L)))*vis*pow(max(f, 0.), 1./2.2);
+	}
+	float amb = (ambientDay*dayVis + ambientDark)*mix(.72 - .25*storm, 1.15, clamp(hn, 0., 1.));
+#ifdef EXP_LIGHT
+	vec3 skyAmb = expEncode(expGroundA.rgb + expSkySH[0].rgb*.282095 + vec3(expGroundB.w))
+			*mix(.72 - .25*storm, 1.15, clamp(hn, 0., 1.));
+	return (mix(vec3(amb), skyAmb, expGroundA.w) + lit*cloudGain)*cloudColor.rgb;
+#else
+	return (vec3(amb) + lit*cloudGain)*cloudColor.rgb;
+#endif
 }
 
 void main()
@@ -220,7 +260,7 @@ void main()
 		vec3 unit = p/r;
 		wxFootFeet = max(wxFootFeet, 90.);
 		float dayVis = smoothstep(-.1, .25, dot(unit, normalize(ambientSun - p)));
-		vec3 col = cloudShade(p, den, hn, storm, dayVis, t);
+		vec3 col = expLimb > 0. ? expShade(p, unit, d, den, hn, storm, dayVis) : cloudShade(p, den, hn, storm, dayVis, t);
 		for(int k=0; k<flashCount; k++)
 		{
 			float fd = 1. - dot(unit, flashP[k].xyz);
@@ -246,6 +286,12 @@ void main()
 		vec3 air = airSpan(eyePos, d, 0., fragDist.r, 3, .5, od);
 		vec3 Tv = mix(vec3(1.), airViewT(od), .6);
 		sum = mix(sum, sum*Tv + airTone(air)*(1. - T)*.45, airStrength);
+	}
+	if(expLimb > 0. && eyeR > rT)
+	{
+		float lf = smoothstep(.03, .3, -dot(d, normalize(eyePos + d*t0)));
+		sum *= lf;
+		T = mix(1., T, lf);
 	}
 	fragColor = vec4(sum, 1. - T);
 }

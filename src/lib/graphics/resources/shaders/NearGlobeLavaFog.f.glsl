@@ -6,6 +6,7 @@
 //-+---+---+---+---+---+---+---+---+---|---+---+---+---+---+---+-==+---+---+---|---+---+---+---+---+---+---+---+---+---+---+---+---|
 
 #version 150
+#ExpLight
 
 #ifdef PER_PIXEL_LIGHTING
 
@@ -252,7 +253,11 @@ void main()
 #ifdef PER_PIXEL_LIGHTING
 	vec4 vertColor = vec4(computeSolarLighting(light, vertLitShininess, vertLitP, normalize(vertLitN)), 1) * vertLitScale;
 #endif
+#ifdef EXP_LIGHT
+	vec3 glowColor = vertColor.rgb + expGlowLocked(vec3(glow,glow,glow));
+#else
 	vec3 glowColor = vertColor.rgb + vec3(glow,glow,glow);		// Brighten incoming vertex color.
+#endif
 	glowColor = min(glowColor, vec3(1,1,1));
 	fragColor.rgb *= glowColor;
 	fragColor.a = 1;

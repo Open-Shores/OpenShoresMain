@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OpenShores
 
 #version 150
+#ExpLight
 
 uniform sampler2D						tex;
 uniform sampler2D						texDepth;
@@ -55,11 +56,22 @@ void main()
 		if(sunAtten[i] > 0.)
 			lit += sunCol[i]*max(dot(toSun/d, up), 0.)/(sunAtten[i]*d*d);
 	}
+#ifdef EXP_LIGHT
+	vec3 expFillL = expGroundA.rgb + expSkySH[0].rgb*.282095 + vec3(expGroundB.w);
+	lit = mix(lit, expEncode(max(lit - vec3(ambient), vec3(0.)) + expFillL), expGroundA.w);
+#endif
 	vec3 crust = vec3(.075, .058, .052)*(.55 + small)*min(lit, vec3(1.));
 	vec3 glow = mix(vec3(.95, .2, .03), vec3(1., .78, .24), hot*hot)*(.45 + hot*.85);
+#ifdef EXP_LIGHT
+	glow = expGlowLocked(glow);
+#endif
 	vec3 close = mix(crust, glow, smoothstep(.08, .5, hot));
 	vec3 molten = texture(tex, fract(P.xy/900.)).rgb;
+#ifdef EXP_LIGHT
+	vec3 color = mix(expGlowLocked(molten*molten*vec3(2.2, 1.6, 1.2)), close, detail);
+#else
 	vec3 color = mix(molten*molten*vec3(2.2, 1.6, 1.2), close, detail);
+#endif
 
 	float fog = zLava*fogDensity;
 	color = mix(color, fogColor, (1. - clamp(1./exp(fog*fog), 0., 1.))*.75);

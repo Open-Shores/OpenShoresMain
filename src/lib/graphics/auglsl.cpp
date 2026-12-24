@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <QAtomicInt>
 //
+#include "auexpatmo.h"
+#include "auexppost.h"
+#include "auexpsky.h"
 #include "augleffects.h"
 #include "auglslerr.h"
 #include "auscface.h"
@@ -58,6 +61,303 @@ void AuGLSLLandData(AuOpenGLFunctions& GLf, const float* block)
 	GLf.glBindBuffer(GL_UNIFORM_BUFFER, s_LandBuffer);
 	GLf.glBufferSubData(GL_UNIFORM_BUFFER, 0, 48, block);
 	GLf.glBindBufferBase(GL_UNIFORM_BUFFER, 7, s_LandBuffer);
+}
+
+static GLuint s_ExpLightBuffer = 0;
+static GLuint s_ExpLightPbo[2] = { 0, 0 };
+static int s_ExpLightPboFrame[2] = { -1, -1 };
+static float s_ExpLightExposure = 1.f;
+static GLuint s_ExpLightCube = 0;
+static float s_ExpLightSky[3] = { 0.f, 0.f, 0.f };
+static float s_ExpLightLast[4] = { 0.f, 0.f, 0.f, 0.f };
+
+void AuGLSLExpLightValues(float* v)
+{
+	for(int c=0; c<4; c++)
+		v[c] = AuGLSLShader::ExpGraphics() && AuExpPost::FrameActive() ? s_ExpLightLast[c] : 0.f;
+}
+
+void AuGLSLExpEye(AuOpenGLFunctions& GLf, float x, float y, float z, float lunar)
+{
+	if(!AuGLSLShader::ExpGraphics())
+		return;
+	GLint program = 0;
+	GLf.glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+	if(!program)
+		return;
+	GLint loc = GLf.glGetUniformLocation((GLuint)program, "expEye");
+	if(loc >= 0)
+		GLf.glUniform4f(loc, x, y, z, lunar);
+}
+
+static const int ExpLightFloats = 76;
+
+static void ExpLightSend(AuOpenGLFunctions& GLf, const float* block)
+{
+	if(!s_ExpLightBuffer)
+	{
+		GLf.glGenBuffers(1, &s_ExpLightBuffer);
+		GLf.glBindBuffer(GL_UNIFORM_BUFFER, s_ExpLightBuffer);
+		GLf.glBufferData(GL_UNIFORM_BUFFER, ExpLightFloats*sizeof(float), 0, GL_DYNAMIC_DRAW);
+	}
+	GLf.glBindBuffer(GL_UNIFORM_BUFFER, s_ExpLightBuffer);
+	GLf.glBufferSubData(GL_UNIFORM_BUFFER, 0, ExpLightFloats*sizeof(float), block);
+	GLf.glBindBufferBase(GL_UNIFORM_BUFFER, 8, s_ExpLightBuffer);
+}
+
+static void ExpLightExposure(AuGLEffects& re)
+{
+	GLuint adapt = AuExpPost::AdaptTexture();
+	if(!adapt)
+	{
+		s_ExpLightExposure = 1.f;
+		return;
+	}
+	GLint packWas = 0;
+	re.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packWas);
+	if(!s_ExpLightPbo[0])
+	{
+		re.glGenBuffers(2, s_ExpLightPbo);
+		for(int i=0; i<2; i++)
+		{
+			re.glBindBuffer(GL_PIXEL_PACK_BUFFER, s_ExpLightPbo[i]);
+			re.glBufferData(GL_PIXEL_PACK_BUFFER, 4*sizeof(float), 0, GL_STREAM_READ);
+		}
+	}
+	int frame = AuExpPost::FrameNo();
+	int slot = frame & 1;
+	re.glBindBuffer(GL_PIXEL_PACK_BUFFER, s_ExpLightPbo[slot]);
+	if(s_ExpLightPboFrame[slot] >= 0 && frame != s_ExpLightPboFrame[slot])
+	{
+		const float* p = (const float*)re.glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, sizeof(float), GL_MAP_READ_BIT);
+		if(p)
+		{
+			float a = p[0];
+			re.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+			if(a > 0.f && a < 1e30f)
+				s_ExpLightExposure = MAX(MIN(exp2f(AuExpPost::EvMax()), powf(.025f/a, .6f)), exp2f(AuExpPost::EvMin()));
+		}
+		s_ExpLightPboFrame[slot] = -1;
+	}
+	if(s_ExpLightPboFrame[slot] < 0)
+	{
+		GLint texWas = 0;
+		re.glGetIntegerv(GL_TEXTURE_BINDING_2D, &texWas);
+		re.glBindTexture(GL_TEXTURE_2D, adapt);
+		re.glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, 0);
+		re.glBindTexture(GL_TEXTURE_2D, (GLuint)texWas);
+		s_ExpLightPboFrame[slot] = frame;
+	}
+	re.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packWas);
+}
+
+static float s_ExpLightSH[27] = { 0.f };
+
+static void ExpLightSkySH(AuGLEffects& re, int level)
+{
+	GLint w = 0;
+	re.glGetTexLevelParameteriv(GL_TEXTURE_CUBE_MAP_POSITIVE_X, level, GL_TEXTURE_WIDTH, &w);
+	if(w < 1 || w > 64)
+		return;
+	QVector<float> texel(w*w*4);
+	double sh[27] = { 0. };
+	for(int f=0; f<6; f++)
+	{
+		re.glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA, GL_FLOAT, texel.data());
+		for(int y=0; y<w; y++)
+			for(int x=0; x<w; x++)
+			{
+				double sc = 2.*(x + .5)/w - 1., tc = 2.*(y + .5)/w - 1.;
+				double faceDir[6][3] = { { 1., -tc, -sc }, { -1., -tc, sc }, { sc, 1., tc }, { sc, -1., -tc },
+						{ sc, -tc, 1. }, { -sc, -tc, -1. } };
+				double len = sqrt(1. + sc*sc + tc*tc);
+				double dx = faceDir[f][0]/len, dy = faceDir[f][1]/len, dz = faceDir[f][2]/len;
+				double weight = 4./((double)w*w*len*len*len);
+				double basis[9] = { .282095, .488603*dy, .488603*dz, .488603*dx, 1.092548*dx*dy, 1.092548*dy*dz,
+						.315392*(3.*dz*dz - 1.), 1.092548*dx*dz, .546274*(dx*dx - dy*dy) };
+				for(int c=0; c<3; c++)
+				{
+					double v = texel[(y*w + x)*4 + c];
+					if(!(v > 0. && v < 1e30))
+						v = 0.;
+					for(int k=0; k<9; k++)
+						sh[3*k + c] += v*basis[k]*weight;
+				}
+			}
+	}
+	for(int k=0; k<9; k++)
+		for(int c=0; c<3; c++)
+			s_ExpLightSH[3*k + c] = (float)(sh[3*k + c]*(k == 0 ? 1. : k < 4 ? 2./3. : .25));
+}
+
+static void ExpLightSky(AuGLEffects& re)
+{
+	float lod = 0.f;
+	GLuint cube = AuExpSky::CurrentCube(lod);
+	if(cube == s_ExpLightCube)
+		return;
+	s_ExpLightCube = cube;
+	for(int c=0; c<3; c++)
+		s_ExpLightSky[c] = 0.f;
+	for(int k=0; k<27; k++)
+		s_ExpLightSH[k] = 0.f;
+	if(!cube)
+		return;
+	GLint packWas = 0, cubeWas = 0, width = 0;
+	re.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packWas);
+	re.glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &cubeWas);
+	re.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+	int level = MAX((int)(lod + .5f), 0);
+	re.glGetTexLevelParameteriv(GL_TEXTURE_CUBE_MAP_POSITIVE_X, level, GL_TEXTURE_WIDTH, &width);
+	if(width == 1)
+		for(int f=0; f<6; f++)
+		{
+			float px[4] = { 0.f, 0.f, 0.f, 0.f };
+			re.glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA, GL_FLOAT, px);
+			for(int c=0; c<3; c++)
+				s_ExpLightSky[c] += (px[c] > 0.f && px[c] < 1e30f ? px[c] : 0.f)/6.f;
+		}
+	if(width == 1)
+		ExpLightSkySH(re, MAX(level - 3, 0));
+	re.glBindTexture(GL_TEXTURE_CUBE_MAP, (GLuint)cubeWas);
+	re.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packWas);
+}
+
+static float s_ExpLightHud[ExpLightFloats] = { 0.f };
+
+void AuGLSLExpLightHud(AuOpenGLFunctions& GLf)
+{
+	if(AuGLSLShader::ExpGraphics() && s_ExpLightBuffer)
+		ExpLightSend(GLf, s_ExpLightHud);
+}
+
+static double ExpPanelLit(const AuGLSun& sun)
+{
+	if(sun.m_ShadowCount <= 0)
+		return 1.;
+	double px = -sun.m_LocX, py = -sun.m_LocY, pz = -sun.m_LocZ;
+	double x = px*sun.m_XVec.x + py*sun.m_XVec.y + pz*sun.m_XVec.z;
+	double y = px*sun.m_YVec.x + py*sun.m_YVec.y + pz*sun.m_YVec.z;
+	return MAX(MIN(1., sin((atan2(y, x) - sun.m_ShadowAngle)*sun.m_ShadowCount)*2.), 0.);
+}
+
+void AuGLSLExpLight(AuGLEffects& re)
+{
+	float block[ExpLightFloats] = { 0.f };
+	if(!AuGLSLShader::ExpGraphics())
+		return;
+	AuGLSLShader::SetExpInterior(false);
+	if(!AuExpPost::FrameActive())
+	{
+		ExpLightSend(re, block);
+		return;
+	}
+	ExpLightExposure(re);
+	AuExpPost::SetLitExposure(s_ExpLightExposure);
+	ExpLightSky(re);
+	const float* bodies = re.GLSL().ShadowBodies();
+	int count = re.GLSL().ShadowBodyCount();
+	double space = 1., bestSin = 0.;
+	int best = -1;
+	for(int b=0; b<count; b++)
+	{
+		double r = bodies[4*b + 3];
+		double x = bodies[4*b], y = bodies[4*b + 1], z = bodies[4*b + 2];
+		double d = sqrt(x*x + y*y + z*z);
+		if(!(r > 0.))
+			continue;
+		double k = MAX(MIN(1., (d/r - 1.02)/.06), 0.);
+		space = MIN(space, k*k*(3. - 2.*k));
+		if(d > r*1.0001 && r/d > bestSin)
+		{
+			bestSin = r/d;
+			best = b;
+		}
+	}
+	float shine[3] = { 0.f, 0.f, 0.f };
+	for(int i=0; i<MAX_SUNS; i++)
+	{
+		const AuGLSun& sun = re.Sun(i);
+		if(!sun.m_Enabled)
+			continue;
+		if(best < 0 || !(sun.m_Attenuation > 0.f))
+			continue;
+		double cx = bodies[4*best], cy = bodies[4*best + 1], cz = bodies[4*best + 2], r = bodies[4*best + 3];
+		double d = sqrt(cx*cx + cy*cy + cz*cz);
+		double sx = sun.m_LocX - cx, sy = sun.m_LocY - cy, sz = sun.m_LocZ - cz;
+		double ds = sqrt(sx*sx + sy*sy + sz*sz);
+		if(!(ds > 0.))
+			continue;
+		double irr = MIN(1./(sun.m_Attenuation*ds*ds), 1.2);
+		double a = acos(MAX(MIN(1., -(sx*cx + sy*cy + sz*cz)/(ds*d)), -1.));
+		double phase = (sin(a) + (3.14159265358979 - a)*cos(a))/3.14159265358979;
+		double k = .3*irr*(2./3.)*phase*(r/d)*(r/d);
+		shine[0] += (float)(k*sun.m_ColorR);
+		shine[1] += (float)(k*sun.m_ColorG);
+		shine[2] += (float)(k*sun.m_ColorB);
+	}
+	float skyDim = MIN(1.f, 3.03f/MAX(s_ExpLightExposure, .000001f));
+	float lift[3] = { .000378f, .000416f, .000605f };
+	for(int c=0; c<3; c++)
+	{
+		block[c] = (s_ExpLightSky[c] + lift[c])*skyDim;
+		block[4 + c] = shine[c];
+	}
+	block[3] = (float)space;
+	block[7] = (float)bestSin;
+	block[12] = s_ExpLightExposure;
+	block[13] = skyDim;
+	block[14] = 1.2f;
+	for(int k=0; k<9; k++)
+		for(int c=0; c<3; c++)
+			block[16 + 4*k + c] = (s_ExpLightSH[3*k + c] + (k ? 0.f : lift[c]*3.5449077f))*skyDim;
+	AuExpSky::EyeRotation(block + 52);
+	float up[3], zen[3];
+	if(AuExpAtmo::EyeGround(up, zen))
+	{
+		bool ring = AuExpAtmo::EyeRing();
+		double floorLum = 0.;
+		for(int i=0; i<MAX_SUNS; i++)
+		{
+			const AuGLSun& sun = re.Sun(i);
+			if(!sun.m_Enabled || !(sun.m_Attenuation > 0.f))
+				continue;
+			double ds = sqrt((double)sun.m_LocX*sun.m_LocX + (double)sun.m_LocY*sun.m_LocY
+					+ (double)sun.m_LocZ*sun.m_LocZ);
+			if(!(ds > 0.))
+				continue;
+			double irr = MIN(1./(sun.m_Attenuation*ds*ds), 1.2);
+			double k = MAX(MIN(1., ((up[0]*sun.m_LocX + up[1]*sun.m_LocY + up[2]*sun.m_LocZ)/ds + .18)/.53), 0.);
+			double sky = irr*k*k*(3. - 2.*k)*.35*(ring ? ExpPanelLit(sun) : 1.);
+			float col[3] = { sun.m_ColorR, sun.m_ColorG, sun.m_ColorB };
+			for(int c=0; c<3; c++)
+				block[64 + c] += (float)(sky*col[c]*(1. - zen[c]));
+			floorLum = MAX(floorLum, .004*irr*(.2126*col[0] + .7152*col[1] + .0722*col[2]));
+		}
+		block[67] = 1.f;
+		for(int c=0; c<3; c++)
+			block[68 + c] = up[c];
+		block[71] = (float)floorLum;
+	}
+	const QColor& sodium = AuGLLight::ColorSodiumVapor();
+	block[72] = (float)sodium.redF();
+	block[73] = (float)sodium.greenF();
+	block[74] = (float)sodium.blueF();
+	for(int k=0; k<ExpLightFloats; k++)
+		s_ExpLightHud[k] = block[k];
+	s_ExpLightHud[12] = 0.f;
+	s_ExpLightHud[67] = 0.f;
+	if(best >= 0)
+	{
+		double x = bodies[4*best], y = bodies[4*best + 1], z = bodies[4*best + 2];
+		double d = sqrt(x*x + y*y + z*z);
+		for(int c=0; c<3; c++)
+			block[8 + c] = (float)(bodies[4*best + c]/d);
+	}
+	for(int c=0; c<4; c++)
+		s_ExpLightLast[c] = block[c];
+	ExpLightSend(re, block);
 }
 
 void AuGLSLHoldSource(bool hold)
@@ -2429,7 +2729,7 @@ QString AuPerfTimers::EndFrame(int capFps, int syncItems)
 
 	static const char* const detailNames[CD_Count] = { "terrain uploads", "plant uploads", "uploads deferred", "flora textures",
 			"shader rebuild", "trash delete", "scene lock wait", "globe create", "plant sync work",
-			"view smoothing" };
+			"view smoothing", "exp sky bake", "exp cloud shell", "exp ring bake" };
 	QStringList detail;
 	for(int d=0; d<CD_Count; d++)
 	{
@@ -2623,12 +2923,13 @@ QString AuPerfTimers::TakeGpuReport()
 	static const char* const names[GP_Count] = { "other", "sun shadows", "light shadows", "sky/far", "terrain", "plants/rocks",
 			"structures/ships", "water", "atmosphere/clouds", "other scene", "hud", "backdrop", "suns", "nebula/warp",
 			"cloud march", "cloud temporal", "cloud blur+upsample", "cloud glare", "cloud shadow", "air scatter+AO", "haze sheets",
-			"AtmScatter", "far globe/tint", "depth/color copies" };
+			"AtmScatter", "far globe/tint", "depth/color copies", "exp post", "exp sky", "exp sky bake", "exp particles",
+			"exp atmosphere", "exp globe", "exp cloud bake", "exp giant", "exp ring" };
 	int frames = s.gpuFrames;
 	quint64 total = 0, family = s.gpuNs[GP_Atmosphere];
-	for(int p=GP_CloudMarch; p<GP_Count; p++)
+	for(int p=GP_CloudMarch; p<GP_ExpPost; p++)
 		family += s.gpuNs[p];
-	QStringList parts, split;
+	QStringList parts, split, expSplit;
 	for(int p=0; p<GP_Count; p++)
 	{
 		total += s.gpuNs[p];
@@ -2636,13 +2937,16 @@ QString AuPerfTimers::TakeGpuReport()
 			parts.append(QString("%1 %2").arg(names[p]).arg(PerfFrameMs(p == GP_Atmosphere ? family : s.gpuNs[p], frames), 0, 'f', 2));
 	}
 	split.append(QString("old shells/other %1").arg(PerfFrameMs(s.gpuNs[GP_Atmosphere], frames), 0, 'f', 2));
-	for(int p=GP_CloudMarch; p<GP_Count; p++)
+	for(int p=GP_CloudMarch; p<GP_ExpPost; p++)
 		split.append(QString("%1 %2 (x%3)").arg(names[p]).arg(PerfFrameMs(s.gpuNs[p], frames), 0, 'f', 2)
 				.arg(s.callFrames > 0 ? (double)s.passCalls[p]/s.callFrames : 0., 0, 'f', 1));
+	for(int p=GP_ExpPost; p<GP_Count; p++)
+		expSplit.append(QString("%1 %2 (x%3)").arg(names[p]).arg(PerfFrameMs(s.gpuNs[p], frames), 0, 'f', 2)
+				.arg(s.callFrames > 0 ? (double)s.passCalls[p]/s.callFrames : 0., 0, 'f', 1));
 	QString report = QString("%1 frames timed, %2 dropped, %3 over %4 pass changes; %5; total %6; atmosphere/clouds split: %7; "
-			"most pass changes in a frame %8")
+			"most pass changes in a frame %8; exp passes: %9")
 			.arg(frames).arg(s.gpuDropped).arg(s.gpuOverflow).arg(c_PerfGpuSegments).arg(parts.join(", "))
-			.arg(PerfFrameMs(total, frames), 0, 'f', 2).arg(split.join(", ")).arg(s.maxChanges);
+			.arg(PerfFrameMs(total, frames), 0, 'f', 2).arg(split.join(", ")).arg(s.maxChanges).arg(expSplit.join(", "));
 	for(int p=0; p<GP_Count; p++)
 	{
 		s.gpuNs[p] = 0;
@@ -2657,6 +2961,7 @@ QString AuPerfTimers::TakeGpuReport()
 }
 
 bool AuGLSLShader::s_PerPixelLighting = false;
+bool AuGLSLShader::s_ExpGraphics = false;
 float AuGLSLShader::s_PerPixelSkinGloss = .4f;
 float AuGLSLShader::s_PerPixelClothGloss = .1f;
 float AuGLSLShader::s_PerPixelHairGloss = .5f;
@@ -2861,6 +3166,32 @@ bool AuGLSLShader::PerPixelLighting()
 	return s_PerPixelLighting;
 }
 
+void AuGLSLShader::SetExpGraphics(bool on)
+{
+	s_ExpGraphics = on;
+}
+
+static bool s_ExpInteriorNow = false;
+static const AuGLSLProgram* s_ExpInteriorProgram = 0;
+static QHash<const AuGLSLProgram*, GLint> s_ExpInteriorLoc;
+
+void AuGLSLShader::SetExpInterior(bool on)
+{
+	s_ExpInteriorNow = on;
+	if(s_ExpGraphics && s_ExpInteriorProgram)
+		s_ExpInteriorProgram->SendExpInterior(on);
+}
+
+bool AuGLSLShader::ExpInterior()
+{
+	return s_ExpInteriorNow;
+}
+
+bool AuGLSLShader::ExpGraphics()
+{
+	return s_ExpGraphics;
+}
+
 AuGLSLShader::AuGLSLShader(AuOpenGLFunctions& GLf, GLenum shaderType, const QString& shaderName, unsigned int maxLights,
 		const QByteArray& extraDefines)
 {
@@ -2935,6 +3266,19 @@ AuGLSLShader::AuGLSLShader(AuOpenGLFunctions& GLf, GLenum shaderType, const QStr
 			}
 			src.insert(lineEnd + 1, defines);
 		}
+	}
+
+	if(s_ExpGraphics)
+	{
+		int versionAt = src.indexOf("#version");
+		int lineEnd = versionAt < 0 ? -1 : src.indexOf('\n', versionAt);
+		bool globe = !s_PerPixelLighting && !shaderName.contains(QLatin1String("Fog"))
+				&& (shaderName.startsWith(QLatin1String("FarGlobeLit")) || shaderName.startsWith(QLatin1String("NearGlobe")));
+		if(lineEnd >= 0 && globe)
+			src.insert(lineEnd + 1, QByteArray("#define EXP_LIGHT 1\n#define PER_PIXEL_LIGHTING 1\n#define SHADOWS 1\n"));
+		else if(lineEnd >= 0)
+			src.insert(lineEnd + 1, QByteArray(s_PerPixelLighting && !s_Shadows ? "#define EXP_LIGHT 1\n#define SHADOWS 1\n"
+					: "#define EXP_LIGHT 1\n"));
 	}
 
 	if(!extraDefines.isEmpty())
@@ -3042,6 +3386,13 @@ AuGLSLShader::AuGLSLShader(AuOpenGLFunctions& GLf, GLenum shaderType, const QStr
 		}
 		QByteArray light = AuUncompress(*lsi, __FILE__, __LINE__,shaderName);
 		src.replace(QByteArray("#SunLight"), light);
+	}
+
+	if(src.contains("#ExpLight"))
+	{
+		QHash<QString, QByteArray>::const_iterator eli = s_GLSLProgramSrc.find(QString("H_ExpLight.glsl"));
+		src.replace(QByteArray("#ExpLight"), eli == s_GLSLProgramSrc.end() || (*eli).isEmpty() ? QByteArray()
+				: AuUncompress(*eli, __FILE__, __LINE__, shaderName));
 	}
 
 	QString maxl = QString("%1").arg(maxLights);
@@ -3272,6 +3623,19 @@ void AuGLSLProgram::SendContentCloakIfInUse() const
 		SendContentCloak();
 }
 
+void AuGLSLProgram::SendExpInterior(bool on) const
+{
+	if(!AuGLSLShader::ExpGraphics() || !m_GLf || !m_Program)
+		return;
+	QHash<const AuGLSLProgram*, GLint>::const_iterator it = s_ExpInteriorLoc.constFind(this);
+	if(it == s_ExpInteriorLoc.constEnd() || *it < 0)
+		return;
+	GLint program = 0;
+	m_GLf->glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+	if((GLuint)program == m_Program)
+		m_GLf->glUniform1f(*it, on ? 1.f : 0.f);
+}
+
 void AuGLSLProgram::Select()
 {
 	m_GLf->glUseProgram(m_Program);	// Select this shader program.
@@ -3280,6 +3644,20 @@ void AuGLSLProgram::Select()
 	if(!m_LandLooked)
 	{
 		m_LandLooked = true;
+		if(AuGLSLShader::ExpGraphics())
+		{
+			s_ExpInteriorLoc.insert(this, m_GLf->glGetUniformLocation(m_Program, "expInterior"));
+			GLuint expBlock = m_GLf->glGetUniformBlockIndex(m_Program, "ExpLightBlock");
+			if(expBlock != GL_INVALID_INDEX)
+			{
+				m_GLf->glUniformBlockBinding(m_Program, expBlock, 8);
+				if(!s_ExpLightBuffer)
+				{
+					float nothing[ExpLightFloats] = { 0 };
+					ExpLightSend(*m_GLf, nothing);
+				}
+			}
+		}
 		GLuint block = m_GLf->glGetUniformBlockIndex(m_Program, "LandBlock");
 		if(block != GL_INVALID_INDEX)
 		{
@@ -3290,6 +3668,11 @@ void AuGLSLProgram::Select()
 				AuGLSLLandData(*m_GLf, nothing);
 			}
 		}
+	}
+	if(AuGLSLShader::ExpGraphics())
+	{
+		s_ExpInteriorProgram = this;
+		SendExpInterior(s_ExpInteriorNow);
 	}
 	SendShadowBodies();
 	SendSunShadowMap();
@@ -3616,6 +3999,8 @@ void AuGLSLProgram::DeleteProgram()
 
 void AuGLSLProgram::Deselect()
 {
+	if(s_ExpInteriorProgram == this)
+		s_ExpInteriorProgram = 0;
 	m_GLf->glUseProgram(0);
 	if(AuRenderCounters::s_On)
 		AuRenderCounters::NameProgram(0, 0);

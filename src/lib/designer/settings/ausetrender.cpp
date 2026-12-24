@@ -35,11 +35,13 @@
 #include <QToolButton>
 #include <memory>
 
+static int s_RenderStyle = 1;
+
 class AuRenderBox : public QGroupBox
 {
 public:
 	AuRenderBox(const QString& title, const QString& section, bool wide, QWidget* parent) : QGroupBox(title, parent),
-			m_Wide(wide), m_Pairs(1), m_Open(false), m_Any(true), m_Toggle(0), m_Grid(new QGridLayout(this)),
+			m_Wide(wide), m_Pairs(1), m_Style(0), m_Open(false), m_Any(true), m_Toggle(0), m_Grid(new QGridLayout(this)),
 			m_Search(section.toLower() + " " + title.toLower())
 	{
 		m_Grid->setContentsMargins(8, 14, 8, 6);
@@ -53,6 +55,7 @@ public:
 		item.w[0] = label;
 		item.w[1] = control;
 		item.w[2] = value;
+		item.style = m_Style;
 		item.text = m_Search;
 		for(int i=0; i<3; i++)
 		{
@@ -75,6 +78,11 @@ public:
 			value->setMinimumWidth(64);
 		}
 		m_Items << item;
+	}
+
+	void Style(int style)
+	{
+		m_Style = style;
 	}
 
 	void Fold(const QString& text)
@@ -109,6 +117,7 @@ private:
 	struct Item
 	{
 		QWidget*						w[3];
+		int								style;
 		QString							text;
 	};
 
@@ -130,7 +139,7 @@ private:
 		for(int ii = 0; ii < m_Items.size(); ii++)
 		{
 			const Item& item = m_Items[ii];
-			bool match = m_Query.isEmpty() || item.text.contains(m_Query);
+			bool match = item.style <= s_RenderStyle && (m_Query.isEmpty() || item.text.contains(m_Query));
 			if(match)
 				m_Any = true;
 			if(!match || !open)
@@ -166,6 +175,7 @@ private:
 
 	bool								m_Wide;
 	int									m_Pairs;
+	int									m_Style;
 	bool								m_Open;
 	bool								m_Any;
 	QToolButton*						m_Toggle;
@@ -286,8 +296,26 @@ static AuRenderSection* AddRenderSection(const QString& title, QWidget* content,
 	return section;
 }
 
+static void ApplyGraphicsStyle(bool classic)
+{
+	AuVolClouds::SetClassic(classic);
+	AuGlobal::SetClassicGraphics(classic);
+	AuVolClouds::SetWaterMode(g_Au.Settings().readNumEntry("/Settings/WaterMode", 1));
+	AuVolClouds::SetGiantMode(g_Au.Settings().readNumEntry("/Settings/GiantMode", 1));
+	AuVolClouds::SetAtmMode(g_Au.Settings().readNumEntry("/Settings/AtmosphereMode", 1));
+	AuVolClouds::SetBeltMode(g_Au.Settings().readNumEntry("/Settings/BeltMode", 1));
+	AuVolClouds::SetNebulaMode(g_Au.Settings().readNumEntry("/Settings/NebulaMode", 1));
+	AuVolClouds::SetWormholeMode(g_Au.Settings().readNumEntry("/Settings/WormholeMode", 1));
+	AuGLSLShader::SetPerPixelLighting(!classic && g_Au.PerPixelLighting());
+	AuGLSLShader::SetShadows(!classic && g_Au.Shadows());
+}
+
 AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 {
+	bool expRunning = AuGLSLShader::ExpGraphics();
+	s_RenderStyle = g_Au.Settings().readNumEntry("/Settings/GraphicsStyle", -1);
+	if(s_RenderStyle < 0 || s_RenderStyle > 2)
+		s_RenderStyle = g_Au.Settings().readNumEntry("/Settings/ExpGraphics", 0) == 1 || expRunning ? 2 : 1;
 	QPushButton* queryVers = new QPushButton(tr("OpenGL Versions"));
 	if(glContextOk)
 		queryVers->setToolTip(tr("<html><b>Query OpenGL Versions</b><br>"
@@ -392,7 +420,7 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	connect(ckdrawhelmethud, SIGNAL(stateChanged(int)), SLOT(SetDrawHelmetHUDAlways(int)));
 
 	QCheckBox* classicLoadingAnimation = new QCheckBox(tr("Use classic loading animation"));
-	classicLoadingAnimation->setChecked(g_Au.UseClassicLoadingAnimation());
+	classicLoadingAnimation->setChecked(g_Au.Settings().readBoolEntry("/Settings/UseClassicLoadingAnimation", false));
 	classicLoadingAnimation->setToolTip(tr("<html>Use the classic star animation during loading and warp travel.<br>"
 			"Uncheck to use the modern tunnel animation. Wormhole travel keeps its own animation.</html>"));
 	connect(classicLoadingAnimation, SIGNAL(stateChanged(int)), SLOT(SetUseClassicLoadingAnimation(int)));
@@ -516,7 +544,10 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	m_CloudMode = new QComboBox(this);
 	m_CloudMode->addItem(tr("Old"));
 	m_CloudMode->addItem(tr("New (Volumetric)"));
-	m_CloudMode->setCurrentIndex(g_Au.CloudMode());
+	int cloudModeChoice = g_Au.Settings().readNumEntry("/Settings/CloudMode", 1);
+	if(cloudModeChoice < 0 || cloudModeChoice > 1)
+		cloudModeChoice = 1;
+	m_CloudMode->setCurrentIndex(cloudModeChoice);
 	m_CloudMode->setToolTip(tr("<html><b>Clouds / Weather</b><br>"
 				"New draws volumetric clouds and storms and needs a capable graphics card. "
 				"Ringworlds, gas giants and the designer keep the old clouds."
@@ -533,8 +564,8 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 				"Resolution of the volumetric clouds relative to the screen. Lower is faster and softer."
 				"</html>"));
 	connect(m_CloudVolumeScale, SIGNAL(currentIndexChanged(int)), SLOT(SetCloudVolumeScale(int)));
-	m_CloudVolumeScaleLabel->setEnabled(g_Au.CloudMode() == 1);
-	m_CloudVolumeScale->setEnabled(g_Au.CloudMode() == 1);
+	m_CloudVolumeScaleLabel->setEnabled(cloudModeChoice == 1);
+	m_CloudVolumeScale->setEnabled(cloudModeChoice == 1);
 
 	QLabel* waterModeLabel = new QLabel(tr("Water"));
 	QComboBox* waterMode = new QComboBox(this);
@@ -851,21 +882,21 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	treeTrunkMaxSegsSpin->setValue(g_Au.TreeTrunkMaxSegs());
 	connect(treeTrunkMaxSegsSpin, SIGNAL(valueChanged(int)), SLOT(TreeTrunkMaxSegsChanged(int)));
 
-	QCheckBox* newFlora = new QCheckBox(tr("New Trees (Experimental)"));
+	QCheckBox* newFlora = new QCheckBox(tr("New Trees"));
 	newFlora->setChecked(g_Au.Settings().readBoolEntry(AuGlobal::NewFloraKey(), false));
-	newFlora->setToolTip(tr("<html><p><b>New Trees (Experimental)</b><br>"
+	newFlora->setToolTip(tr("<html><p><b>New Trees</b><br>"
 				"</html>"));
 	connect(newFlora, SIGNAL(stateChanged(int)), SLOT(SetNewFlora(int)));
 
 	QCheckBox* terrainBlending = new QCheckBox(tr("Terrain Texture Blending"));
-	terrainBlending->setChecked(g_Au.TerrainBlending());
+	terrainBlending->setChecked(g_Au.Settings().readBoolEntry(AuGlobal::TerrainBlendingKey(), true));
 	terrainBlending->setToolTip(tr("<html><p><b>Terrain Texture Blending</b><br>"
 				"Ground textures blend softly between altitude bands and slopes and do not repeat in a visible grid.</p>"
 				"</html>"));
 	connect(terrainBlending, SIGNAL(stateChanged(int)), SLOT(SetTerrainBlending(int)));
 
 	QCheckBox* classicGroundTextures = new QCheckBox(tr("Use Classic Ground Textures"));
-	classicGroundTextures->setChecked(g_Au.ClassicGroundTextures());
+	classicGroundTextures->setChecked(g_Au.Settings().readBoolEntry(AuGlobal::ClassicGroundTexturesKey(), false));
 	classicGroundTextures->setToolTip(tr("<html><p><b>Use Classic Ground Textures</b><br>"
 				"Worlds use only the original ground textures, in their own colors. "
 				"A world seen from space changes the next time it is loaded.</p></html>"));
@@ -1131,6 +1162,98 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	renderCounters->setParent(this);
 	renderCounters->hide();
 
+	QLabel* expBloomTitle = new QLabel(tr("Bloom"));
+	int expBloomNow = MAX(MIN(100, g_Au.Settings().readNumEntry("/Settings/ExpBloom", 100)), 0);
+	QLabel* expBloomLabel = new QLabel(QString("%1%").arg(expBloomNow));
+	QSlider* expBloom = new QSlider(Qt::Horizontal, this);
+	expBloom->setRange(0, 100);
+	expBloom->setSingleStep(5);
+	expBloom->setPageStep(10);
+	expBloom->setValue(expBloomNow);
+	expBloom->setTracking(false);
+	expBloom->setToolTip(tr("<html><b>Bloom</b><br>"
+				"How much very bright light, such as suns and sunlit clouds, glows into its surroundings. "
+				"0% turns the glow off.</html>"));
+	connect(expBloom, &QSlider::sliderMoved, this, [expBloomLabel](int value)
+	{
+		expBloomLabel->setText(QString("%1%").arg(value));
+	});
+	connect(expBloom, &QSlider::valueChanged, this, [expBloomLabel](int value)
+	{
+		expBloomLabel->setText(QString("%1%").arg(value));
+		g_Au.Settings().writeEntry("/Settings/ExpBloom", value);
+	});
+	auto expCheck = [this](const QString& text, const QString& key, int def, const QString& tip)
+	{
+		QCheckBox* check = new QCheckBox(text, this);
+		check->setChecked(g_Au.Settings().readNumEntry(key, def) != 0);
+		check->setToolTip(tip);
+		connect(check, &QCheckBox::toggled, this, [key](bool on)
+		{
+			g_Au.Settings().writeEntry(key, on ? 1 : 0);
+		});
+		return check;
+	};
+	auto expCombo = [this](const QString& key, int def, const QStringList& names, const QList<int>& values,
+			const QString& tip)
+	{
+		QComboBox* combo = new QComboBox(this);
+		for(int i=0; i<names.size() && i<values.size(); i++)
+			combo->addItem(names[i], values[i]);
+		int at = combo->findData(g_Au.Settings().readNumEntry(key, def));
+		combo->setCurrentIndex(at >= 0 ? at : MAX(0, combo->findData(def)));
+		combo->setToolTip(tip);
+		connect(combo, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
+				[combo, key](int index)
+		{
+			if(index >= 0)
+				g_Au.Settings().writeEntry(key, combo->itemData(index).toInt());
+		});
+		return combo;
+	};
+	QStringList offNormalHigh;
+	offNormalHigh << tr("Off") << tr("Normal") << tr("High");
+	QCheckBox* expAutoExposure = expCheck(tr("Auto Exposure"), "/Settings/ExpAutoExposure", 1,
+			tr("<html><b>Auto Exposure</b><br>When checked, the view adjusts its brightness the way an eye does: "
+			"darker when looking at a sun, brighter in shadow and at night.</html>"));
+	QCheckBox* expGrain = expCheck(tr("Film Grain"), "/Settings/ExpGrain", 1,
+			tr("<html><b>Film Grain</b><br>When checked, a faint grain is added to the picture. "
+			"It hides colour banding in dark skies.</html>"));
+	QCheckBox* expFlare = expCheck(tr("Lens Flare"), "/Settings/ExpFlare", 0,
+			tr("<html><b>Lens Flare</b><br>When checked, bright suns throw flare reflections across the view.</html>"));
+	QLabel* expToneMapLabel = new QLabel(tr("Tone Mapping"));
+	QComboBox* expToneMap = expCombo("/Settings/ExpToneMap", 0, QStringList() << tr("AgX") << tr("ACES"),
+			QList<int>() << 0 << 1,
+			tr("<html><b>Tone Mapping</b><br>How bright light is turned into screen colours. "
+			"AgX keeps bright colours natural and soft. "
+			"ACES gives stronger contrast and more saturated highlights.</html>"));
+	QLabel* expSkyLabel = new QLabel(tr("Sky Detail"));
+	QComboBox* expSky = expCombo("/Settings/ExpSkySize", 1024, QStringList() << tr("Normal") << tr("High"),
+			QList<int>() << 1024 << 2048,
+			tr("<html><b>Sky Detail</b><br>Detail of the star sky and galaxy, made when you enter a sector. "
+			"High is sharper and takes longer to make.<br>Normal: 1024 pixels. High: 2048 pixels.</html>"));
+	QLabel* expParticlesLabel = new QLabel(tr("Space Particles"));
+	QComboBox* expParticles = expCombo("/Settings/ExpParticles", 2,
+			QStringList() << tr("Off") << tr("Low") << tr("High"), QList<int>() << 0 << 1 << 2,
+			tr("<html><b>Space Particles</b><br>"
+			"Dust, sunlit motes and gas wisps that drift past while you fly in space.</html>"));
+	QLabel* expSurfaceLabel = new QLabel(tr("Planet Surfaces"));
+	QComboBox* expSurface = expCombo("/Settings/ExpSurface", 1, offNormalHigh, QList<int>() << 0 << 1 << 2,
+			tr("<html><b>Planet Surfaces</b><br>Detailed surfaces for planets and moons seen from space. "
+			"High uses more video memory.<br>Off: the game's own far textures.</html>"));
+	QLabel* expShellLabel = new QLabel(tr("Clouds Seen from Orbit"));
+	QComboBox* expShell = expCombo("/Settings/ExpCloudShell", 1, offNormalHigh, QList<int>() << 0 << 1 << 2,
+			tr("<html><b>Clouds Seen from Orbit</b><br>Cloud cover drawn from the planet's real weather when you "
+			"look down from space. High uses more video memory.</html>"));
+	QLabel* expAtmLabel = new QLabel(tr("Atmospheres"));
+	QComboBox* expAtm = expCombo("/Settings/ExpAtmosphere", 2,
+			QStringList() << tr("Off") << tr("Half Resolution") << tr("Full Resolution"), QList<int>() << 0 << 2 << 1,
+			tr("<html><b>Atmospheres</b><br>Light scattering in the air, from the ground and from space. "
+			"Half Resolution is faster inside an atmosphere.</html>"));
+	QCheckBox* expRingLight = expCheck(tr("Ringworld Sky Lighting"), "/Settings/ExpRingLight", 1,
+			tr("<html><b>Ringworld Sky Lighting</b><br>When checked, the ground of a ringworld is lit by its own sky "
+			"as well as by the sun.</html>"));
+
 	QLabel* ownBodyLabel = new QLabel(tr("Own Body"));
 	QLabel* terrainDetailLabel = new QLabel(tr("Terrain Detail"));
 	QLabel* shadowSizeLabel = new QLabel(tr("Shadow Map"));
@@ -1155,6 +1278,7 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 		AuRenderBox* box = sec->Box(tr("Screen"));
 		box->Row(frameRateLabel, frameRate);
 		box->Row(fovlabel, m_FoVSlider, m_FoVLabel);
+		box->Style(1);
 		box->Row(classicLoadingAnimation);
 		box = sec->Box(tr("First Person View"));
 		box->Row(ownBodyLabel, cbdrawme);
@@ -1162,16 +1286,37 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 		box->Row(ckdrawhelmethud);
 	}
 	{
+		AuRenderSection* sec = AddRenderSection(tr("Experimental"), content, contentLay, sections);
+		AuRenderBox* box = sec->Box(tr("Camera"));
+		box->Style(2);
+		box->Row(expBloomTitle, expBloom, expBloomLabel);
+		box->Row(expAutoExposure);
+		box->Row(expGrain);
+		box->Row(expFlare);
+		box->Row(expToneMapLabel, expToneMap);
+		box = sec->Box(tr("Space and Planets"));
+		box->Style(2);
+		box->Row(expSkyLabel, expSky);
+		box->Row(expParticlesLabel, expParticles);
+		box->Row(expSurfaceLabel, expSurface);
+		box->Row(expShellLabel, expShell);
+		box->Row(expAtmLabel, expAtm);
+		box->Row(expRingLight);
+	}
+	{
 		AuRenderSection* sec = AddRenderSection(tr("Sky & Space"), content, contentLay, sections);
 		AuRenderBox* box = sec->Box(tr("Sky Box"));
 		box->Row(ckdrawsky);
 		box->Row(ckdrawneb);
+		box->Style(1);
 		box->Row(nebulaModeLabel, nebulaMode);
 		box->Row(m_NebulaQualityLabel, m_NebulaQuality);
+		box->Style(0);
 		box->Row(m_SkyBoxMipmap);
 		box->Row(skyboxsizelabel, m_SkyBoxSizeSlider, m_SkyBoxSizeLabel);
 		box = sec->Box(tr("Space"));
 		box->Row(ckdrawspecks);
+		box->Style(1);
 		box->Row(giantModeLabel, giantMode);
 		box->Row(beltModeLabel, beltMode);
 		box->Row(wormholeModeLabel, wormholeMode);
@@ -1180,13 +1325,17 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	{
 		AuRenderSection* sec = AddRenderSection(tr("Planets & Weather"), content, contentLay, sections);
 		AuRenderBox* box = sec->Box(tr("Atmosphere"));
+		box->Style(1);
 		box->Row(atmModeLabel, atmMode);
 		box->Row(cloudModeLabel, m_CloudMode);
 		box->Row(m_CloudVolumeScaleLabel, m_CloudVolumeScale);
+		box->Style(0);
 		box->Row(cloudsLabel, cloudsSlider, m_Clouds);
 		box->Row(ckdrawprecip);
 		box = sec->Box(tr("Water"));
+		box->Style(1);
 		box->Row(waterModeLabel, waterMode);
+		box->Style(0);
 		box->Row(ckbumpmapseas);
 		box = sec->Box(tr("World Map"));
 		box->Row(mapQualLabel, mapQualSlider, m_WorldMapQuality);
@@ -1194,11 +1343,15 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	{
 		AuRenderSection* sec = AddRenderSection(tr("Terrain"), content, contentLay, sections);
 		AuRenderBox* box = sec->Box(tr("Ground"));
+		box->Style(1);
 		box->Row(terrainDetailLabel, cbterraindetail);
+		box->Style(0);
 		box->Row(detailedTerrainRangeLabel, detailedTerrainRangeSlider, m_DetailedTerrainRange);
 		box->Row(groundTextureSizeLabel, groundTextureSizeSlider, m_GroundTextureSize);
+		box->Style(1);
 		box->Row(terrainBlending);
 		box->Row(classicGroundTextures);
+		box->Style(0);
 		box->Row(mipmapGroundTextures);
 		box = sec->Box(tr("View Ranges"));
 		box->Row(rockViewRangeLabel, rockViewRangeSlider, m_RockViewRange);
@@ -1207,7 +1360,9 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	{
 		AuRenderSection* sec = AddRenderSection(tr("Plants"), content, contentLay, sections);
 		AuRenderBox* box = sec->Box(tr("Plants"));
+		box->Style(1);
 		box->Row(newFlora);
+		box->Style(0);
 		box->Row(grassLabel, grassSlider, m_GroundCoverQuantity);
 		box->Row(grassViewRangeLabel, grassViewRangeSlider, m_GrassViewRange);
 		box->Row(shrubViewRangeLabel, shrubViewRangeSlider, m_ShrubViewRange);
@@ -1217,12 +1372,16 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 	{
 		AuRenderSection* sec = AddRenderSection(tr("Lighting & Shadows"), content, contentLay, sections);
 		AuRenderBox* box = sec->Box(tr("Lighting"));
+		box->Style(1);
 		box->Row(perPixelLighting);
+		box->Style(0);
 		box->Row(maxLightsLabel, maxLightsSlider, m_MaxLightsLabel);
+		box->Style(1);
 		box->Row(skinGlossTitle, glossSliders[0], m_SkinGlossLabel);
 		box->Row(clothGlossTitle, glossSliders[1], m_ClothGlossLabel);
 		box->Row(hairGlossTitle, glossSliders[2], m_HairGlossLabel);
 		box = sec->Box(tr("Shadows"));
+		box->Style(1);
 		box->Row(shadows);
 		box->Row(m_ShadowMapsCheck);
 		box->Row(shadowCasterTitle);
@@ -1230,6 +1389,7 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 			box->Row(m_ShadowCasterChecks[ci]);
 		box->Row(secondSun);
 		box = sec->Box(tr("Shadow Quality"), true);
+		box->Style(1);
 		box->Row(shadowSizeLabel, cbshadowsize);
 		box->Row(shadowSoftLabel, cbshadowsoft);
 		box->Row(shadowCacheLabel, cbshadowcache);
@@ -1330,21 +1490,75 @@ AuSetRender::AuSetRender(bool glContextOk, QWidget *parent) : QWidget(parent)
 		if(i >= 0 && i < sections.size())
 			scroll->verticalScrollBar()->setValue(sections[i]->y());
 	});
-	connect(find, &QLineEdit::textChanged, this, [this, scroll, sections, current, drawLinks, spy](const QString& text)
+	auto refilter = [this, find, scroll, sections, current, drawLinks, spy]()
 	{
-		QString query = text.trimmed().toLower();
+		QString query = find->text().trimmed().toLower();
 		for(int si = 0; si < sections.size(); si++)
 			sections[si]->SetQuery(query);
 		scroll->verticalScrollBar()->setValue(0);
 		*current = -1;
 		drawLinks();
 		QTimer::singleShot(0, this, spy);
-	});
+	};
+	connect(find, &QLineEdit::textChanged, this, refilter);
 	drawLinks();
+
+	QLabel* styleLabel = new QLabel(tr("Graphics:"));
+	QLabel* styleDesc = new QLabel;
+	styleDesc->setWordWrap(true);
+	QLabel* styleRestart = new QLabel;
+	styleRestart->setWordWrap(true);
+	styleRestart->setStyleSheet("QLabel { color: rgb(216,178,74); }");
+	QStringList styleDescs;
+	styleDescs << tr("The original game look and settings. Newer effects are off, and your Enhanced choices are kept "
+			"for when you switch back.")
+			<< tr("Adds volumetric clouds, nebulae and wormholes, new water, atmospheres, gas giants and asteroid "
+			"belts, shadows and per-pixel lighting.")
+			<< tr("Enhanced plus HDR lighting, a new star sky, and planets, clouds and atmospheres seen from space. "
+			"Still in testing.");
+	QString restartOn = tr("Experimental graphics start after you restart the game.");
+	QString restartOff = tr("Experimental graphics stay on until you restart the game.");
+	auto showStyle = [styleDesc, styleRestart, styleDescs, restartOn, restartOff, expRunning](int style)
+	{
+		styleDesc->setText(styleDescs.value(style));
+		styleRestart->setText(style == 2 ? restartOn : restartOff);
+		styleRestart->setVisible((style == 2) != expRunning);
+	};
+	QHBoxLayout* styleLay = new QHBoxLayout;
+	styleLay->setSpacing(6);
+	styleLay->addWidget(styleLabel);
+	QList<QPushButton*> styleButtons;
+	const QString styleNames[3] = { tr("Classic"), tr("Enhanced"), tr("Experimental") };
+	for(int i=0; i<3; i++)
+	{
+		QPushButton* button = new QPushButton(styleNames[i]);
+		button->setCheckable(true);
+		button->setChecked(i == s_RenderStyle);
+		button->setStyleSheet("QPushButton:checked { color: white; border-image: none; "
+				"border: 2px solid rgb(216,178,74); border-radius: 4px; background-color: rgb(15,32,80); }");
+		styleLay->addWidget(button);
+		styleButtons << button;
+	}
+	styleLay->addWidget(styleDesc, 1);
+	for(int i=0; i<3; i++)
+		connect(styleButtons[i], &QPushButton::clicked, this, [i, styleButtons, showStyle, refilter, expRunning]()
+		{
+			for(int b=0; b<3; b++)
+				styleButtons[b]->setChecked(b == i);
+			s_RenderStyle = i;
+			g_Au.Settings().writeEntry("/Settings/GraphicsStyle", i);
+			if(!expRunning)
+				ApplyGraphicsStyle(i == 0);
+			showStyle(i);
+			refilter();
+		});
+	showStyle(s_RenderStyle);
 
 	QVBoxLayout* lay = new QVBoxLayout;
 	lay->setMargin(2);
 	lay->setSpacing(4);
+	lay->addLayout(styleLay);
+	lay->addWidget(styleRestart);
 	lay->addLayout(topLay);
 	lay->addWidget(links);
 	lay->addWidget(scroll, 1);
