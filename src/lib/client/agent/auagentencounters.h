@@ -47,6 +47,10 @@ protected slots:
 	void VekTarSwarm();
 	void VekTarZone();
 	void VekTarDrone();
+	void ShroudHere();
+	void ShroudSetLevel();
+	void ShroudTickNow();
+	void ShroudNodeKilled();
 };
 
 #endif // AuAgentEncounters_H

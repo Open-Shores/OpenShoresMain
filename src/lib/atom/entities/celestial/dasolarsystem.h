@@ -10,6 +10,7 @@
 
 #include "aucommodityexchange.h"
 #include "daatom.h"
+#include "vektarroster.h"
 #include <QReadWriteLock>
 #include <QVector>
 
@@ -844,11 +845,23 @@ public:
 
 	static double VekTarRadiusFraction(const AuPoint& sectorLoc);
 
+	static const int* VekTarBreakpoints();
+
+	static int VekTarTier(const AuPoint& sectorLoc);
+
+	static VEKTAR_ZONE VekTarZoneOfTier(int tier);
+
 	static VEKTAR_ZONE VekTarZone(const AuPoint& sectorLoc);
 
 	static float VekTarEncounterChance(VEKTAR_ZONE zone);
 
 	static QString VekTarDesignation();
+
+	static QString VekTarShipTitle(int type);
+
+	static void VekTarRosterIds(quint32* ids, QString* empire);
+
+	static int VekTarShipTypeOfDesign(quint32 designId);
 
 	static bool FarHidden(const AuPoint& viewLoc, double radius);
 
@@ -861,9 +874,24 @@ public:
 	static void NewModesFarEnd();
 	static void NewModesEnd(AuAtomRenderInfo& ari);
 
-	int VekTarEncounter(DaVessel* victim, bool agentTriggered, int forceKind);
+	int VekTarEncounter(DaVessel* victim, bool agentTriggered, int forceKind, int choice = 0);
 
-	int VekTarEncounterSpawn(DaVessel* victim, VEKTAR_ZONE zone, int kind);
+	int VekTarEncounterSpawn(DaVessel* victim, int tier, int kind, int forcedType, bool agentTriggered);
+
+	DaVessel* VekTarSpawnShip(const AuScReport& design, int type, int kind, const DaVessel* target, AuPoint& loc,
+			quint8 quality, bool revealed, const QString& whereMade);
+
+	int VekTarCarrierLaunch(DaVessel* carrier);
+
+	bool VekTarCommanded(const DaVessel* ship);
+
+	int VekTarDreadnoughtLost(DaVessel* dreadnought);
+
+	const DaVessel* VekTarHeaviestEnemy(const DaVessel* ship, CITIZEN_POSTURE posture) const;
+
+	int VekTarBattleshipRetarget(DaVessel* battleship);
+
+	quint8 VekTarQuality(VEKTAR_ZONE zone) const;
 
 	virtual void RxUpdate(QDataStream& fromServer, bool isFirstUpdate);
 

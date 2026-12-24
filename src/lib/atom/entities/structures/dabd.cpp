@@ -20,6 +20,7 @@
 #include "auatomchat.h"
 #include "auatomrenderinfo.h"
 #include "aubddesign.h"
+#include "aushroud.h"
 #include "aubox.h"
 #include "aucommpacket.h"
 #include "audialog.h"
@@ -11085,6 +11086,8 @@ float DaBd::SensorRange() const
 	// Decay range according to damage.
 	range *= (float)hitsLeft / (float)m_Design.SensorHits();
 	m_DesignLock.unlock();
+	if(AuShroud::On())
+		range = range * AuShroud::SensorPercentAt(this) / 100.f;
 	return range;
 }
 
@@ -41378,7 +41381,7 @@ bool DaBd::IsShipWeaponTarget(const AuId& shipId, int gunnerDomain, const AuId& 
 			return false;	// I am not an enemy.
 
 		// Pirates do not attack ground targets.
-		bool isPirateAttacker = DgEmpire::IsPirate(gunnerEmpire);
+		bool isPirateAttacker = DgEmpire::IsAIEmpire(gunnerEmpire);
 		if(isPirateAttacker)
 			return false;
 	}

@@ -64,6 +64,7 @@
 #include "auscpreview.h"
 #include "auselcontiguousdlg.h"
 #include "ausetcontrols.h"
+#include "aushroudfog.h"
 #include "ausound.h"
 #include "austylesheet.h"
 #include "daanimal.h"
@@ -3346,6 +3347,8 @@ void AuDesignerView::RenderScene(DaPerson* sceneAtom)
 
 		OldShipRender(sceneAtom);
 	}
+
+	AuShroudFog::DrawGrade(*m_RenderInfo->re, false);
 
 	AuGpuPassScope gpuHud(AuPerfTimers::GP_Hud);
 	if(s_RenderScene)

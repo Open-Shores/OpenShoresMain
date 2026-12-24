@@ -19228,7 +19228,7 @@ void DaSentient::CommandShip(DaVessel* ship)
 				orderComplete = true;
 				completionCode = 8;
 			}
-			else if(IsVekTar() && ship->IsPirateWithFreeWill())
+			else if(IsVekTar() && ship->IsPirateWithFreeWill() && !ship->IsVekTarRaider())
 			{
 				if(destAtom->IsInAtmosphere())
 				{
@@ -19296,7 +19296,7 @@ void DaSentient::CommandShip(DaVessel* ship)
 				orderComplete = true;							// The target is no longer in the system or not a vessel.
 				completionCode = 8;
 			}
-			else if(IsVekTar() && ship->IsPirateWithFreeWill())
+			else if(IsVekTar() && ship->IsPirateWithFreeWill() && !ship->IsVekTarRaider())
 			{
 				if(destAtom->IsInAtmosphere())
 				{
@@ -26748,6 +26748,16 @@ void DaSentient::VekTarMissionOrderChanged(DaVessel* ship, const AuMissionOrder&
 	}
 
 	ship->SetCrewPosture(POSTURE_Berserk);
+	const DaSolarSystem* huntSystem = dynamic_cast<const DaSolarSystem*>(ship->FindEnvironmentAtom());
+	if(huntSystem && DaSolarSystem::VekTarShipTypeOfDesign(ship->DesignId()) == VEKTAR_Battleship)
+	{
+		const DaVessel* heaviest = huntSystem->VekTarHeaviestEnemy(ship, Posture());
+		if(heaviest)
+		{
+			ship->MissionAppendOrder(AuMissionOrderAttack(heaviest->Id(), heaviest->Name()));
+			return;
+		}
+	}
 	if(!ship->LockedBlip().IsNull())
 	{
 		const DaAtom* system = ship->FindEnvironmentAtom();
@@ -26767,7 +26777,7 @@ void DaSentient::PirateMissionOrderChanged(DaVessel* ship, const AuMissionOrder&
 	if(ship->IsOnAMission())
 		return;
 
-	if(IsVekTar())
+	if(IsVekTar() && !ship->IsVekTarRaider())
 	{
 		VekTarMissionOrderChanged(ship, prevOrder);
 		return;

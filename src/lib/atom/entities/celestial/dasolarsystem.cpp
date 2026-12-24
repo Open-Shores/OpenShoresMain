@@ -14,6 +14,9 @@
 #include "aunoise.h"
 #include "auParticleSystem.h"
 #include "ausegment.h"
+#include "aushroud.h"
+#include "aushroudclient.h"
+#include "aushroudfog.h"
 #include "daarena.h"
 #include "daasteroid.h"
 #include "daatomlist.h"
@@ -324,7 +327,7 @@ void DaSolarSystem::TxUpdate(QDataStream& toClient, const AuTime& tmLastUpdate, 
 	toClient << m_ScannedBy;			// Empire ids that have scanned this system.
 	m_ScannedByLock.unlock();
 
-	toClient << GenHabWire();
+	toClient << (quint8)(GenHabWire() | AuShroud::WireOfSystem(this));
 	toClient << m_GenSeed;
 }
 
@@ -340,6 +343,7 @@ void DaSolarSystem::RxUpdate(QDataStream& fromServer, bool isFirstUpdate)
 	fromServer >> ui8;
 	m_GenHab = (HABITABILITY)(ui8 & 0x07);
 	m_CompanionsDescending = (ui8 & c_GenHabDescending) != 0;
+	AuShroudClient::NoteWire(Id().GetID(), ui8);
 	fromServer >> m_GenSeed;
 }
 
@@ -2925,6 +2929,7 @@ void DaSolarSystem::RenderEnvironment(const AuMatrix4x4& projection, const AuMat
 
 	AuLightEyeScope lightEyeScope;
 	NewModesEye(*this, model, tmodel, ari, sceneAtom);
+	AuShroudFog::SetFrame(AuShroudClient::LevelAt(sceneAtom), AuShroudClient::FogFadeAt(sceneAtom));
 
 	// Render the solar system's environment first.
 	if(!sceneAtom->IsEyeUnderWater())
@@ -2934,6 +2939,7 @@ void DaSolarSystem::RenderEnvironment(const AuMatrix4x4& projection, const AuMat
 		{
 			AuGpuPassScope gpuFar(AuPerfTimers::GP_Backdrop);
 			env->RenderEnvironment(projection, farProjection, model, ari, sceneAtom);
+			AuShroudFog::DrawSky(*ari.re);
 			ari.re->glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 		}
 	}
@@ -3056,6 +3062,7 @@ void DaSolarSystem::RenderEnvironment(const AuMatrix4x4& projection, const AuMat
 		RenderSc(projection, ari, rmod, sceneAtom, shadSc, shadScFog, shadScGlobe, shadScGlobeFog, shadScRingworld,
 				shadScRingworldFog, PASS_NearBlend);
 	}
+	AuShroudFog::DrawLayers(*ari.re, projection);
 	NewModesEnd(ari);
 }
 
@@ -4477,6 +4484,13 @@ void DaSolarSystem::Tock(const AuTime& last, const AuTime& now, const AuScripts&
 	if(!IsNormal())
 		return;
 
+	if(AuShroud::On() && last.IsNewPeriod(now, d_MSecPerMin, Id().GetID() ^ 0x5D0Du))
+	{
+		if(AuShroud::NoteSystemLevel(Id().GetID(), AuShroud::LevelOfSystem(this)))
+			SetModified(NOTIFY_Scene);
+		tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
+	}
+
 	// Test for conditions that permit this solar system to decay back to a pristine empty state.
 	if(last.ElapsedDayTicks(now) > 0)
 	{
@@ -5460,16 +5474,29 @@ double DaSolarSystem::VekTarRadiusFraction(const AuPoint& sectorLoc)
 	return sectorLoc.Length() / DaGalaxy::Radius(ShoresOfHazeron) + jitter;
 }
 
+const int* DaSolarSystem::VekTarBreakpoints()
+{
+	static int s_Breaks[VEKTAR_TierCount - 1] = { 12, 25, 45, 75 };
+	static const bool s_Custom = VekTarRoster::ParseBreakpoints(qgetenv("AU_VEKTAR_BREAKPOINTS").constData(), s_Breaks);
+	Q_UNUSED(s_Custom);
+	return s_Breaks;
+}
+
+int DaSolarSystem::VekTarTier(const AuPoint& sectorLoc)
+{
+	return VekTarRoster::Tier(VekTarRadiusFraction(sectorLoc), VekTarBreakpoints());
+}
+
+DaSolarSystem::VEKTAR_ZONE DaSolarSystem::VekTarZoneOfTier(int tier)
+{
+	if(tier <= VEKTAR_TierInnerCore)
+		return VEKTAR_ZoneCore;
+	return (VEKTAR_ZONE)(tier - 1);
+}
+
 DaSolarSystem::VEKTAR_ZONE DaSolarSystem::VekTarZone(const AuPoint& sectorLoc)
 {
-	double frac = VekTarRadiusFraction(sectorLoc);
-	if(frac < .25)
-		return VEKTAR_ZoneCore;
-	if(frac < .45)
-		return VEKTAR_ZoneBand;
-	if(frac < .75)
-		return VEKTAR_ZoneOuter;
-	return VEKTAR_ZoneRim;
+	return VekTarZoneOfTier(VekTarTier(sectorLoc));
 }
 
 float DaSolarSystem::VekTarEncounterChance(VEKTAR_ZONE zone)
@@ -5496,7 +5523,68 @@ QString DaSolarSystem::VekTarDesignation()
 	return QString("%1-%2").arg(syllables[g_Au.Dice().Roll(1, count, -1)]).arg(g_Au.Dice().Roll(1, 999));
 }
 
-int DaSolarSystem::VekTarEncounter(DaVessel* victim, bool agentTriggered, int forceKind)
+QString DaSolarSystem::VekTarShipTitle(int type)
+{
+	switch(type)
+	{
+	case VEKTAR_Raider:
+		return tr("Buzzer");
+	case VEKTAR_Mote:
+		return tr("Mote");
+	case VEKTAR_Lancer:
+		return tr("Lancer");
+	case VEKTAR_Gunship:
+		return tr("Gunship");
+	case VEKTAR_Carrier:
+		return tr("Carrier");
+	case VEKTAR_Battleship:
+		return tr("Battleship");
+	case VEKTAR_Dreadnought:
+		return tr("Dreadnought");
+	default:
+		return tr("Unknown Ship");
+	}
+}
+
+void DaSolarSystem::VekTarRosterIds(quint32* ids, QString* empire)
+{
+	AuScPref prefs[AuScPrefs::SCROLE_Count];
+	const DgData& gd = g_Au.LockDataForRead();
+	for(int r=0; r<AuScPrefs::SCROLE_Count; r++)
+		prefs[r] = gd.EmpirePreferredBlueprints(VEKTAR_Empire, (AuScPrefs::SCROLE)r);
+	if(empire)
+		gd.EmpireName(VEKTAR_Empire, *empire);
+	g_Au.UnlockData();
+	for(int t=0; t<VEKTAR_ShipCount; t++)
+	{
+		const QList<quint32>& list = prefs[VekTarRoster::Role(t)].Blueprints();
+		int slot = VekTarRoster::Slot(t);
+		ids[t] = slot < list.size() ? list.at(slot) : 0;
+	}
+}
+
+int DaSolarSystem::VekTarShipTypeOfDesign(quint32 designId)
+{
+	if(!designId)
+		return -1;
+	quint32 ids[VEKTAR_ShipCount];
+	VekTarRosterIds(ids, 0);
+	for(int t=0; t<VEKTAR_ShipCount; t++)
+		if(ids[t] == designId)
+			return t;
+	return -1;
+}
+
+quint8 DaSolarSystem::VekTarQuality(VEKTAR_ZONE zone) const
+{
+	static const quint8 zoneQ[] = { 200, 160, 128, 96 };
+	quint8 quality = zoneQ[zone];
+	if(HighestQNonPirateShip() > quality)
+		quality = HighestQNonPirateShip();
+	return quality;
+}
+
+int DaSolarSystem::VekTarEncounter(DaVessel* victim, bool agentTriggered, int forceKind, int choice)
 {
 	if(Galaxy() != ShoresOfHazeron)
 		return -1;
@@ -5505,21 +5593,43 @@ int DaSolarSystem::VekTarEncounter(DaVessel* victim, bool agentTriggered, int fo
 	const DaSector* sector = FindParentSector();
 	if(!sector)
 		return -3;
-	VEKTAR_ZONE zone = VekTarZone(sector->Location());
+	int tier = VekTarTier(sector->Location());
 	int kind = forceKind;
+	int forcedType = -1;
+	auto roll = [](int n) { return g_Au.Dice().Roll(1, n); };
 	if(!kind)
 	{
+		VEKTAR_ZONE zone = VekTarZoneOfTier(tier);
 		if(zone != VEKTAR_ZoneCore && victim->IsCoveredByATC())
 			return -4;
 		float chance = VekTarEncounterChance(zone);
+		int shroud = AuShroud::LevelOfSector(sector->Location());
+		if(shroud > 0)
+			chance = ShroudLogic::EncounterChance(shroud);
 		if(g_Au.Dice().Roll(1,1000) > (int)(chance*10))
 			return 1000 + (int)chance;
-		kind = zone == VEKTAR_ZoneCore ? 2 : 1;
+		kind = VekTarRoster::KindOfTier(tier, roll);
 	}
-	return VekTarEncounterSpawn(victim, zone, kind);
+	else if(kind == VEKTAR_KindSwarm && choice > 0 && choice <= VEKTAR_ShipCount)
+	{
+		forcedType = choice - 1;
+		if(forcedType == VEKTAR_Raider)
+			kind = VEKTAR_KindRaid;
+	}
+	else if(kind == VEKTAR_KindSwarm && choice > VEKTAR_ShipCount && choice <= VEKTAR_ShipCount + 1 + VEKTAR_TierCount)
+	{
+		if(choice > VEKTAR_ShipCount + 1)
+			tier = choice - VEKTAR_ShipCount - 2;
+		kind = VekTarRoster::KindOfTier(tier, roll);
+	}
+	else if(kind == VEKTAR_KindSwarm && tier > VEKTAR_TierBand)
+		tier = VEKTAR_TierBand;
+	else if(kind == VEKTAR_KindProbe && tier == VEKTAR_TierRim)
+		tier = VEKTAR_TierOuter;
+	return VekTarEncounterSpawn(victim, tier, kind, forcedType, agentTriggered);
 }
 
-int DaSolarSystem::VekTarEncounterSpawn(DaVessel* victim, VEKTAR_ZONE zone, int kind)
+int DaSolarSystem::VekTarEncounterSpawn(DaVessel* victim, int tier, int kind, int forcedType, bool agentTriggered)
 {
 	AuEther* ether = Ether();
 	if(!ether)
@@ -5539,94 +5649,330 @@ int DaSolarSystem::VekTarEncounterSpawn(DaVessel* victim, VEKTAR_ZONE zone, int 
 	if(!inSystem)
 		return -13;
 
-	const DgData& gd = g_Au.LockDataForRead();
-	AuScPref motePref = gd.EmpirePreferredBlueprints(VEKTAR_Empire, AuScPrefs::SCROLE_Explorer);
-	AuScPref lancerPref = gd.EmpirePreferredBlueprints(VEKTAR_Empire, AuScPrefs::SCROLE_Military);
+	quint32 ids[VEKTAR_ShipCount];
 	QString empire;
-	gd.EmpireName(VEKTAR_Empire, empire);
-	g_Au.UnlockData();
-	quint32 moteId = motePref.Blueprints().empty() ? 0 : motePref.Blueprints().first();
-	quint32 lancerId = lancerPref.Blueprints().empty() ? 0 : lancerPref.Blueprints().first();
-	if(!moteId)
+	VekTarRosterIds(ids, &empire);
+	AuScReport designs[VEKTAR_ShipCount];
+	unsigned set = 0;
+	unsigned loaded = 0;
+	const DgData& sdd = g_Au.LockScDesignsForRead();
+	for(int t=0; t<VEKTAR_ShipCount; t++)
+	{
+		if(!ids[t])
+			continue;
+		set |= 1u << t;
+		if(sdd.ScDesignReport(ids[t], designs[t]))
+			loaded |= 1u << t;
+	}
+	g_Au.UnlockScDesigns();
+	if(!set)
 		return -14;
 
-	AuScReport moteDesign;
-	AuScReport lancerDesign;
-	const DgData& sdd = g_Au.LockScDesignsForRead();
-	bool moteLoaded = sdd.ScDesignReport(moteId, moteDesign);
-	bool lancerLoaded = lancerId && sdd.ScDesignReport(lancerId, lancerDesign);
-	g_Au.UnlockScDesigns();
-	if(!moteLoaded)
-		return -15;
+	double victimMass = victim->Mass();
+	int raidersMax = 1;
+	if(loaded & (1u << VEKTAR_Raider))
+		raidersMax = VekTarRoster::MassMatch(victimMass, designs[VEKTAR_Raider].MassLbs());
+	double lightest = 0;
+	for(int t=VEKTAR_Lancer; t<=VEKTAR_Gunship; t++)
+		if((loaded & (1u << t)) && designs[t].MassLbs() > 0 && (lightest <= 0 || designs[t].MassLbs() < lightest))
+			lightest = designs[t].MassLbs();
+	int warshipsMax = VekTarRoster::MassMatch(victimMass, lightest);
+
+	auto roll = [](int n) { return g_Au.Dice().Roll(1, n); };
+	VekTarFleet fleet = VekTarRoster::Plan(tier, kind, forcedType, loaded, raidersMax, warshipsMax, roll);
+	if(!fleet.Total())
+		return (set & ~loaded) ? -15 : -14;
+
 	bool revealed = empire != QLatin1String("Unknown");
+	quint8 quality = VekTarQuality(VekTarZoneOfTier(tier));
+	const DaSector* sector = FindParentSector();
+	QString whereMade;
+	if(sector)
+		whereMade = tr("%1 encounter with %2 in %3, %4.")
+			.arg(empire).arg(victim->NameWithEmpire()).arg(Name()).arg(sector->Name());
+	else
+		whereMade = tr("%1 encounter with %2 in %3.").arg(empire).arg(victim->NameWithEmpire()).arg(Name());
 
-	static const quint8 zoneQ[] = { 200, 160, 128, 96 };
-	quint8 quality = zoneQ[zone];
-	if(HighestQNonPirateShip() > quality)
-		quality = HighestQNonPirateShip();
-
-	int motes = g_Au.Dice().Roll(1, 3, 1);
-	int lancers = 0;
-	if(kind == 2 && lancerLoaded)
+	QStringList counts;
+	for(int t=VEKTAR_Dreadnought; t>=VEKTAR_Raider; t--)
 	{
-		int lancersMax = (int)ceilf(victim->Mass() / lancerDesign.MassLbs());
-		lancers = lancersMax <= 1 ? 1 : g_Au.Dice().Roll(1, lancersMax);
-		if(lancers > 3)
-			lancers = 3;
+		for(int i=0; i<fleet.m_Count[t]; i++)
+			VekTarSpawnShip(designs[t], t, fleet.m_Kind, victim, encLoc, quality, revealed, whereMade);
+		if(fleet.m_Count[t])
+			counts << QString("%1:%2").arg(VekTarRoster::LogName(t)).arg(fleet.m_Count[t]);
+	}
+	QString summary = QString("tier=%1 kind=%2 ships=%3 fleet=%4 agent=%5").arg(VekTarRoster::TierLogName(tier))
+		.arg(VekTarRoster::KindLogName(fleet.m_Kind)).arg(fleet.Total()).arg(counts.join(",")).arg(agentTriggered ? 1 : 0);
+	qDebug().noquote() << "DaSolarSystem::VekTarEncounterSpawn" << summary << "system" << *this
+		<< "sector" << (sector ? sector->Name() : QString()) << "victim" << *victim;
+	return fleet.m_Kind;
+}
+
+DaVessel* DaSolarSystem::VekTarSpawnShip(const AuScReport& design, int type, int kind, const DaVessel* target, AuPoint& loc,
+		quint8 quality, bool revealed, const QString& whereMade)
+{
+	AuEther* ether = Ether();
+	if(!ether)
+		return 0;
+	AuMatrix4x4 t;
+	t.Translate(loc);
+	DaSc* ship = new DaSc();
+	ship->ConnectSignals();
+	ship->Create();
+	ship->SetPosAndOrient(AuAtomPos(Id(), t));
+	ether->AddAtom(ship);
+
+	ship->SetDesign(design);
+	if(revealed)
+		ship->SetName(QString("%1 %2").arg(VekTarShipTitle(type)).arg(VekTarDesignation()));
+	else
+		ship->SetName(tr("Unknown Ship"));
+	ship->SetupPirate(VEKTAR_Empire, quality);
+	DaAtomList aboard;
+	ship->ListSubatoms(aboard);
+	for(DaAtomList::const_iterator ai = aboard.cbegin(); ai != aboard.cend(); ai++)
+	{
+		DaNpc* npc = dynamic_cast<DaNpc*>(*ai);
+		if(npc)
+			npc->SetName(revealed ? VekTarDesignation() : tr("Unknown Lifeform"));
+	}
+	ship->SetWhereMade(whereMade);
+
+	g_Au.AtomAdded(ship->Id());
+	ship->SetNormal();
+
+	if(kind == VEKTAR_KindSwarm && type == VEKTAR_Battleship)
+	{
+		const DaVessel* heaviest = VekTarHeaviestEnemy(ship, POSTURE_Berserk);
+		if(heaviest)
+			target = heaviest;
+	}
+
+	if(kind == VEKTAR_KindRaid && target)
+		ship->MissionInsertOrder(0, AuMissionOrderPlunder(target->Id(), target->Name()));
+	else if(kind == VEKTAR_KindSwarm)
+	{
+		ship->SetCrewPosture(POSTURE_Berserk);
+		if(target)
+			ship->MissionInsertOrder(0, AuMissionOrderAttack(target->Id(), target->Name()));
+		else
+			ship->MissionInsertOrder(0, AuMissionOrderStay(2));
+	}
+	else
+	{
+		ship->SetCrewPosture(POSTURE_DefendSelf);
+		ship->MissionInsertOrder(0, AuMissionOrderStay(1));
+	}
+	ship->MissionSetType(AuMission::Single);
+	ship->MissionSetActive(true);
+
+	loc.x += ship->PilotAvoidRadius() * 3;
+	ship->TickTockRecursive();
+	return ship;
+}
+
+int DaSolarSystem::VekTarCarrierLaunch(DaVessel* carrier)
+{
+	if(carrier->CreatedTime().ElapsedMin() >= VEKTAR_CARRIER_LAUNCH_MIN)
+		return 0;
+	quint32 ids[VEKTAR_ShipCount];
+	QString empire;
+	VekTarRosterIds(ids, &empire);
+	if(!ids[VEKTAR_Carrier] || ids[VEKTAR_Carrier] != carrier->DesignId() || !ids[VEKTAR_Mote])
+		return 0;
+
+	DaAtomList atoms;
+	ListSubatoms(atoms);
+	int motes = 0;
+	for(DaAtomList::const_iterator ai = atoms.cbegin(); ai != atoms.cend(); ai++)
+	{
+		const DaVessel* vessel = dynamic_cast<const DaVessel*>(*ai);
+		if(vessel && vessel->IsVekTar() && vessel->DesignId() == ids[VEKTAR_Mote])
+			motes++;
+	}
+	if(motes >= VEKTAR_CARRIER_MOTES_MAX)
+		return 0;
+
+	AuScReport moteDesign;
+	const DgData& sdd = g_Au.LockScDesignsForRead();
+	bool loaded = sdd.ScDesignReport(ids[VEKTAR_Mote], moteDesign);
+	g_Au.UnlockScDesigns();
+	if(!loaded)
+		return 0;
+
+	const DaVessel* target = 0;
+	if(!carrier->LockedBlip().IsNull())
+	{
+		target = dynamic_cast<const DaVessel*>(FindIdRecursive(carrier->LockedBlip()));
+		if(target && (target->EmpireId() == carrier->EmpireId() || target->IsInAtmosphere()))
+			target = 0;
 	}
 
 	const DaSector* sector = FindParentSector();
-	for(int i=0; i<motes+lancers; i++)
+	int tier = sector ? VekTarTier(sector->Location()) : VEKTAR_TierInnerCore;
+	AuPoint loc = carrier->EnvLocation();
+	loc.x += carrier->PilotAvoidRadius() * 2;
+	VekTarSpawnShip(moteDesign, VEKTAR_Mote, VEKTAR_KindSwarm, target, loc, VekTarQuality(VekTarZoneOfTier(tier)),
+			empire != QLatin1String("Unknown"), carrier->WhereMade());
+	qDebug() << "DaSolarSystem::VekTarCarrierLaunch" << *this << "carrier" << *carrier << "motes" << motes + 1
+		<< "target" << (target ? target->Name() : QString());
+	return 1;
+}
+
+class VekTarCommandScan
+{
+public:
+	qint64 m_ScannedMs;
+	QList<AuId> m_Dreadnoughts;
+
+	VekTarCommandScan() : m_ScannedMs(0)
 	{
-		bool isLancer = i >= motes;
-		AuMatrix4x4 t;
-		t.Translate(encLoc);
-		DaSc* ship = new DaSc();
-		ship->ConnectSignals();
-		ship->Create();
-		ship->SetPosAndOrient(AuAtomPos(Id(), t));
-		ether->AddAtom(ship);
-
-		ship->SetDesign(isLancer ? lancerDesign : moteDesign);
-		if(revealed)
-			ship->SetName(QString("%1 %2").arg(isLancer ? tr("Lancer") : tr("Mote")).arg(VekTarDesignation()));
-		else
-			ship->SetName(tr("Unknown Ship"));
-		ship->SetupPirate(VEKTAR_Empire, quality);
-		DaAtomList aboard;
-		ship->ListSubatoms(aboard);
-		for(DaAtomList::const_iterator ai = aboard.cbegin(); ai != aboard.cend(); ai++)
-		{
-			DaNpc* npc = dynamic_cast<DaNpc*>(*ai);
-			if(npc)
-				npc->SetName(revealed ? VekTarDesignation() : tr("Unknown Lifeform"));
-		}
-		if(sector)
-			ship->SetWhereMade(tr("%1 encounter with %2 in %3, %4.")
-				.arg(empire).arg(victim->NameWithEmpire()).arg(Name()).arg(sector->Name()));
-		else
-			ship->SetWhereMade(tr("%1 encounter with %2 in %3.").arg(empire).arg(victim->NameWithEmpire()).arg(Name()));
-
-		g_Au.AtomAdded(ship->Id());
-		ship->SetNormal();
-
-		if(kind == 2)
-		{
-			ship->SetCrewPosture(POSTURE_Berserk);
-			ship->MissionInsertOrder(0, AuMissionOrderAttack(victim->Id(), victim->Name()));
-		}
-		else
-		{
-			ship->SetCrewPosture(POSTURE_DefendSelf);
-			ship->MissionInsertOrder(0, AuMissionOrderStay(1));
-		}
-		ship->MissionSetType(AuMission::Single);
-		ship->MissionSetActive(true);
-
-		encLoc.x += ship->PilotAvoidRadius() * 3;
-		ship->TickTockRecursive();
 	}
-	return kind;
+};
+
+static QMutex s_VekTarCommandLock;
+static QHash<quint32, VekTarCommandScan> s_VekTarCommand;
+
+static void VekTarListVessels(const DaAtom* atom, QList<DaVessel*>& vessels)
+{
+	DaAtomList subs;
+	atom->ListNormalSubatoms(subs);
+	for(DaAtomList::const_iterator ai = subs.cbegin(); ai != subs.cend(); ai++)
+	{
+		DaVessel* vessel = dynamic_cast<DaVessel*>(*ai);
+		if(vessel)
+			vessels.append(vessel);
+		else if(dynamic_cast<const DaStar*>(*ai) || dynamic_cast<const DaWorld*>(*ai))
+			VekTarListVessels(*ai, vessels);
+	}
+}
+
+bool DaSolarSystem::VekTarCommanded(const DaVessel* ship)
+{
+	qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+	QList<AuId> dreadnoughts;
+	s_VekTarCommandLock.lock();
+	VekTarCommandScan& scan = s_VekTarCommand[Id().GetID()];
+	bool rescan = VekTarRoster::CommandRescanDue(scan.m_ScannedMs, nowMs);
+	if(rescan)
+		scan.m_ScannedMs = nowMs;
+	else
+		dreadnoughts = scan.m_Dreadnoughts;
+	s_VekTarCommandLock.unlock();
+
+	if(rescan)
+	{
+		quint32 ids[VEKTAR_ShipCount];
+		VekTarRosterIds(ids, 0);
+		QList<DaVessel*> vessels;
+		if(ids[VEKTAR_Dreadnought])
+			VekTarListVessels(this, vessels);
+		for(QList<DaVessel*>::const_iterator vi = vessels.cbegin(); vi != vessels.cend(); vi++)
+			if((*vi)->DesignId() == ids[VEKTAR_Dreadnought] && (*vi)->IsVekTar() && (*vi)->IsPirateWithFreeWill())
+				dreadnoughts.append((*vi)->Id());
+
+		s_VekTarCommandLock.lock();
+		s_VekTarCommand[Id().GetID()].m_Dreadnoughts = dreadnoughts;
+		if(s_VekTarCommand.size() > VEKTAR_COMMAND_SYSTEMS_MAX)
+		{
+			QHash<quint32, VekTarCommandScan>::iterator si = s_VekTarCommand.begin();
+			while(si != s_VekTarCommand.end())
+			{
+				if(VekTarRoster::CommandScanForgotten(si.value().m_ScannedMs, nowMs))
+					si = s_VekTarCommand.erase(si);
+				else
+					si++;
+			}
+		}
+		s_VekTarCommandLock.unlock();
+	}
+
+	AuPoint shipLoc = ship->EnvLocation();
+	for(QList<AuId>::const_iterator di = dreadnoughts.cbegin(); di != dreadnoughts.cend(); di++)
+	{
+		if(ship->Is(*di))
+			continue;
+		const DaVessel* dreadnought = dynamic_cast<const DaVessel*>(FindIdRecursive(*di));
+		if(!dreadnought || !dreadnought->IsPirateWithFreeWill())
+			continue;
+		double range = dreadnought->SensorRange();
+		if(dreadnought->EnvLocation().Distance2(shipLoc) <= range*range)
+			return true;
+	}
+	return false;
+}
+
+int DaSolarSystem::VekTarDreadnoughtLost(DaVessel* dreadnought)
+{
+	QList<DaVessel*> vessels;
+	VekTarListVessels(this, vessels);
+	int stunned = 0;
+	for(QList<DaVessel*>::const_iterator vi = vessels.cbegin(); vi != vessels.cend(); vi++)
+	{
+		DaVessel* vessel = *vi;
+		if(vessel == dreadnought || !vessel->IsVekTar() || !vessel->IsPirateWithFreeWill())
+			continue;
+		vessel->StunAtLeast(VEKTAR_COMMAND_STUN_SEC);
+		vessel->SetModified();
+		stunned++;
+	}
+	qDebug() << "DaSolarSystem::VekTarDreadnoughtLost" << *this << "ships stunned" << stunned;
+	return stunned;
+}
+
+const DaVessel* DaSolarSystem::VekTarHeaviestEnemy(const DaVessel* ship, CITIZEN_POSTURE posture) const
+{
+	QList<DaVessel*> vessels;
+	VekTarListVessels(this, vessels);
+	AuId gunnerWorldId;
+	int gunnerDomain = ship->GunnerDomain(gunnerWorldId);
+	AuPoint shipLoc = ship->EnvLocation();
+	float range = ship->SensorRange();
+	const DaVessel* heaviest = 0;
+	float heaviestMass = 0;
+	bool quietScan = g_CloakQuietWeaponScan;
+	g_CloakQuietWeaponScan = true;
+	for(QList<DaVessel*>::const_iterator vi = vessels.cbegin(); vi != vessels.cend(); vi++)
+	{
+		const DaVessel* vessel = *vi;
+		if(vessel->EmpireId() == ship->EmpireId() || vessel->IsSpaceStation())
+			continue;
+		float mass = vessel->Mass();
+		if(heaviest && mass <= heaviestMass)
+			continue;
+		AuPoint targetSysLoc;
+		if(vessel->IsInAtmosphere() || vessel->CloakHidesFromShip(ship->Id(), shipLoc) ||
+				!vessel->IsShipWeaponTarget(ship->Id(), gunnerDomain, gunnerWorldId, ship->EmpireId(), posture, shipLoc, range,
+					targetSysLoc))
+			continue;
+		heaviest = vessel;
+		heaviestMass = mass;
+	}
+	g_CloakQuietWeaponScan = quietScan;
+	return heaviest;
+}
+
+int DaSolarSystem::VekTarBattleshipRetarget(DaVessel* battleship)
+{
+	if(VekTarShipTypeOfDesign(battleship->DesignId()) != VEKTAR_Battleship)
+		return 0;
+	DaSentient* officer = battleship->FindCommandingOfficer();
+	if(!officer)
+		return 0;
+	const DaVessel* current = dynamic_cast<const DaVessel*>(FindIdRecursive(battleship->MissionOrderTarget()));
+	const DaVessel* heaviest = VekTarHeaviestEnemy(battleship, officer->Posture());
+	if(!heaviest || heaviest == current || (current && !VekTarRoster::Outweighs(heaviest->Mass(), current->Mass())))
+		return 0;
+
+	const AuMission& mission = battleship->LockMission();
+	quint8 oldOrder = mission.CurrentOrderId();
+	battleship->UnlockMission();
+	battleship->MissionInsertOrder(0, AuMissionOrderAttack(heaviest->Id(), heaviest->Name()));
+	if(oldOrder)
+		battleship->MissionDeleteOrder(oldOrder);
+	qDebug() << "DaSolarSystem::VekTarBattleshipRetarget" << *this << "battleship" << *battleship
+		<< "target" << heaviest->Name() << "mass" << heaviest->Mass() << "was" << (current ? current->Name() : QString());
+	return 1;
 }
 
 int DaSolarSystem::PirateEncounterBase(DaVessel* victim, bool agentTriggered)
@@ -6438,6 +6784,8 @@ void DaSolarSystem::FindATC(const AuPoint& shipLoc, quint32 shipEmpire, const Da
 	atcCity = 0;
 	enemyStation = 0;
 	enemyCity = 0;
+	if(ShroudLogic::BlocksATC(AuShroud::LevelOfSystem(this)))
+		return;
 
 	// Look for an ATC city and an enemy city that have scanners that can reach loc.
 	DaAtomList cities;

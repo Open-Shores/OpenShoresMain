@@ -20,6 +20,7 @@
 #include "auglobal.h"
 #include "auhitnotify.h"
 #include "aunoise.h"
+#include "aushroud.h"
 #include "auscdesign.h"
 #include "auscparts.h"
 #include "ausensorblip.h"
@@ -25784,6 +25785,89 @@ void DaPerson::AgentEncounter(quint8 type, quint32 designId)
 			break;
 		}
 	}
+	else if(type >= 24 && type <= 27)
+	{
+		const DaSector* sector = system->FindParentSector();
+		if(!AuShroud::On())
+			response = tr("The Shroud is off on this server.");
+		else if(system->Galaxy() != ShoresOfHazeron || !sector)
+			response = tr("No Shroud here. It only exists in the Shores of Hazeron galaxy.");
+		else
+		{
+			AuPoint loc = sector->Location();
+			QString who = QString("%1 %2").arg(Id().GetID()).arg(Name());
+			if(type == 24)
+			{
+				int seeded;
+				int changed;
+				int blockUntil;
+				bool stored;
+				int level = AuShroud::LevelOfSector(loc, seeded, stored, changed, blockUntil);
+				DaSolarSystem::VEKTAR_ZONE zone = DaSolarSystem::VekTarZone(loc);
+				QString zoneName;
+				switch(zone)
+				{
+				case DaSolarSystem::VEKTAR_ZoneCore:
+					zoneName = tr("Core");
+					break;
+				case DaSolarSystem::VEKTAR_ZoneBand:
+					zoneName = tr("Contested band");
+					break;
+				case DaSolarSystem::VEKTAR_ZoneOuter:
+					zoneName = tr("Outer galaxy");
+					break;
+				case DaSolarSystem::VEKTAR_ZoneRim:
+					zoneName = tr("Rim");
+					break;
+				}
+				float chance = level > 0 ? ShroudLogic::EncounterChance(level) : DaSolarSystem::VekTarEncounterChance(zone);
+				QString source = stored ? tr("stored, changed %1").arg(QDate::fromJulianDay(changed).toString(Qt::ISODate))
+					: tr("seeded");
+				response = tr("Shroud level %1 here, %2. Zone: %3, at %4% of the galaxy radius. Seeded level: %5.")
+					.arg(level)
+					.arg(source)
+					.arg(zoneName)
+					.arg((int)(DaSolarSystem::VekTarRadiusFraction(loc) * 100))
+					.arg(seeded);
+				response += " " + tr("Sensors %1%, ATC %2, Vek'Tar chance %3% per check.")
+					.arg(ShroudLogic::SensorPercent(level))
+					.arg(ShroudLogic::BlocksATC(level) ? tr("off") : tr("on"))
+					.arg(chance);
+				if(blockUntil > AuShroud::Today())
+					response += " " + tr("Spread from here is blocked until %1.")
+						.arg(QDate::fromJulianDay(blockUntil).toString(Qt::ISODate));
+				if(!g_Au.m_EnableVekTar)
+					response += " " + tr("Levels are frozen while Vek'Tar encounters are off.");
+			}
+			else if(type == 25)
+			{
+				if(designId > SHROUD_RESET)
+					response = tr("Shroud level must be 0 to 5, or 6 for the seeded level.");
+				else
+				{
+					int level = AuShroud::SetLevel(loc, (int)designId, who);
+					if(designId == SHROUD_RESET)
+						response = tr("Shroud level here reset to the seeded level %1.").arg(level);
+					else if(level != (int)designId)
+						response = tr("Shroud level here set to %1, the nearest this zone allows.").arg(level);
+					else
+						response = tr("Shroud level here set to %1.").arg(level);
+				}
+			}
+			else if(type == 26)
+			{
+				AuShroud::TickNow(who);
+				response = tr("Shroud daily tick queued. The result goes to the worker log.");
+			}
+			else
+			{
+				int was = AuShroud::LevelOfSector(loc);
+				int level = AuShroud::NodeKilled(loc, who);
+				response = tr("Shroud node killed here: level %1 to %2. Spread from here is blocked for %3 days.")
+					.arg(was).arg(level).arg(SHROUD_BLOCK_DAYS);
+			}
+		}
+	}
 	else if(type == 23)
 	{
 		DaWorldLL* llworld = dynamic_cast<DaWorldLL*>(FindParentPlanetInEnv());
@@ -25823,6 +25907,12 @@ void DaPerson::AgentEncounter(quint8 type, quint32 designId)
 					.arg((int)(DaSolarSystem::VekTarRadiusFraction(sector->Location()) * 100))
 					.arg(DaSolarSystem::VekTarEncounterChance(zone))
 					.arg(g_Au.m_EnableVekTar ? tr("on") : tr("off"));
+				QStringList types;
+				unsigned unlocked = VekTarRoster::Unlocked(DaSolarSystem::VekTarTier(sector->Location()));
+				for(int t=0; t<VEKTAR_ShipCount; t++)
+					if(unlocked & (1u << t))
+						types << DaSolarSystem::VekTarShipTitle(t);
+				response += " " + tr("Ship types: %1.").arg(types.join(", "));
 			}
 		}
 		else
@@ -25832,7 +25922,8 @@ void DaPerson::AgentEncounter(quint8 type, quint32 designId)
 				response = tr("I must board a spacecraft to trigger a Vek'Tar encounter.");
 			else
 			{
-				int result = system->VekTarEncounter(ship, true, type == 20 ? 1 : 2);
+				int result = system->VekTarEncounter(ship, true, type == 20 ? VEKTAR_KindProbe : VEKTAR_KindSwarm,
+						type == 21 ? (int)designId : 0);
 				switch(result)
 				{
 				case 1:
@@ -25841,6 +25932,9 @@ void DaPerson::AgentEncounter(quint8 type, quint32 designId)
 				case 2:
 					response = tr("Vek'Tar Swarm spawned.");
 					break;
+				case 3:
+					response = tr("Vek'Tar Raid spawned.");
+					break;
 				case -1:
 					response = tr("No Vek'Tar encountered. They only exist in the Shores of Hazeron galaxy.");
 					break;
@@ -25848,10 +25942,10 @@ void DaPerson::AgentEncounter(quint8 type, quint32 designId)
 					response = tr("No Vek'Tar encountered. The encounter location landed outside the current solar system.");
 					break;
 				case -14:
-					response = tr("No Vek'Tar encountered. The Vek'Tar empire has no Explorer (Mote) blueprint set.");
+					response = tr("No Vek'Tar encountered. The Vek'Tar empire has no blueprint set for these ships.");
 					break;
 				case -15:
-					response = tr("No Vek'Tar encountered. The Mote blueprint is not loaded yet. Try again in a moment.");
+					response = tr("No Vek'Tar encountered. A Vek'Tar blueprint is not loaded yet. Try again in a moment.");
 					break;
 				default:
 					response = tr("No Vek'Tar encountered. Unexpected result %1.").arg(result);

@@ -19,6 +19,7 @@
 #include "auscfacestore.h"
 #include "auscparts.h"
 #include "ausceneserverapp.h"
+#include "aushroud.h"
 #include "daanimal.h"
 #include "daarena.h"
 #include "daasteroid.h"
@@ -452,6 +453,15 @@ void DtDb::run()
 					LoadAssignedAtoms();
 
 					ProvideCityReports();
+
+					if(g_Au.IsSceneWorker() && AuShroud::DbDue())
+					{
+						if(OpenDatabase(db))
+						{
+							AuShroud::DbWork(db);
+							db.close();
+						}
+					}
 
 					msleep(1000);
 				}

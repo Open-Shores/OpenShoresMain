@@ -18,6 +18,7 @@
 #include "auscdesign.h"
 #include "auscparts.h"
 #include "auscroute.h"
+#include "aushroud.h"
 #include "ausound.h"
 #include "daanimal.h"
 #include "daatomlist.h"
@@ -3047,6 +3048,7 @@ void DaSc::CombatApplyDamage(const AuCombatAttacker& attacker, const AuCombatWea
 		if(dmgHits > maxHits)
 			qWarning() << "error: DaSc::CombatApplyDamage destroying" << Id() << Name() << "dmg" << dmgHits
 				<< "exceeds max" << maxHits;
+		VekTarDestroyedInCombat();
 		DestroyShip(tr("Structure buckled due to excess damage."));
 		result.m_IsDestroyed = true;
 	}
@@ -3166,6 +3168,7 @@ bool DaSc::DamageSystem(const AuCombatResult& result, bool structural, quint32 h
 				.arg(sysId.ScName());
 
 		LogEvent(AuEventLogEntry::DamageReceived, text);
+		VekTarDestroyedInCombat();
 		DestroyShip(text);
 	}
 	return destroyed;
@@ -10421,6 +10424,8 @@ float DaSc::SensorRange() const
 	// Decay range according to damage.
 	range *= (float)hitsLeft / (float)m_Design.SensorHits();
 	m_DesignLock.unlock();
+	if(AuShroud::On() && !IsVekTar())
+		range = range * AuShroud::SensorPercentAt(this) / 100.f;
 	return range;
 }
 

@@ -45,6 +45,10 @@ AuAgentEncounters::AuAgentEncounters(QWidget* parent) : QWidget(parent)
 	QPushButton* pbvektarswarm = 0;
 	QPushButton* pbvektarzone = 0;
 	QPushButton* pbvektardrone = 0;
+	QPushButton* pbshroudhere = 0;
+	QPushButton* pbshroudlevel = 0;
+	QPushButton* pbshroudtick = 0;
+	QPushButton* pbshroudnode = 0;
 	if(isProgrammer)
 	{
 		pbanimalenc = new QPushButton("Animal Encounter");
@@ -109,6 +113,18 @@ AuAgentEncounters::AuAgentEncounters(QWidget* parent) : QWidget(parent)
 			connect(pbvektardrone, SIGNAL(clicked()), SLOT(VekTarDrone()));
 			pbvektardrone->setToolTip(QString("<html>Spawns one Vek'Tar Drone on the ground in front of you. Result is reported as a thought message.</html>"));
 
+			pbshroudhere = new QPushButton("Shroud Here");
+			connect(pbshroudhere, SIGNAL(clicked()), SLOT(ShroudHere()));
+
+			pbshroudlevel = new QPushButton("Set Shroud Level");
+			connect(pbshroudlevel, SIGNAL(clicked()), SLOT(ShroudSetLevel()));
+
+			pbshroudtick = new QPushButton("Shroud Tick Now");
+			connect(pbshroudtick, SIGNAL(clicked()), SLOT(ShroudTickNow()));
+
+			pbshroudnode = new QPushButton("Shroud Node Killed Here");
+			connect(pbshroudnode, SIGNAL(clicked()), SLOT(ShroudNodeKilled()));
+
 			pbogarbase = new QPushButton("Ogar Pirate Base Here");
 			connect(pbogarbase, SIGNAL(clicked()), SLOT(OgarBase()));
 
@@ -166,6 +182,14 @@ AuAgentEncounters::AuAgentEncounters(QWidget* parent) : QWidget(parent)
 			lay->addWidget(pbvektarzone, row,1, 1,2);
 			row++;
 			lay->addWidget(pbvektardrone, row,1, 1,2);
+			row++;
+			lay->addWidget(pbshroudhere, row,1, 1,2);
+			row++;
+			lay->addWidget(pbshroudlevel, row,1, 1,2);
+			row++;
+			lay->addWidget(pbshroudtick, row,1, 1,2);
+			row++;
+			lay->addWidget(pbshroudnode, row,1, 1,2);
 			row++;
 		}
 		if(pbtestdriver && pbtestcome)
@@ -320,7 +344,15 @@ void AuAgentEncounters::VekTarProbe()
 
 void AuAgentEncounters::VekTarSwarm()
 {
-	auApp->AgentEncounterTestDriver(21, 0);
+	QStringList choices;
+	choices << "Swarm Here" << "Buzzer" << "Mote" << "Lancer" << "Gunship" << "Carrier" << "Battleship" << "Dreadnought"
+		<< "Zone Mix Here" << "Deep Core Mix" << "Inner Core Mix" << "Band Mix" << "Outer Mix" << "Rim Mix";
+	bool ok = false;
+	QString pick = QInputDialog::getItem(this, tr("Vek'Tar Swarm"), tr("Encounter:"), choices, 0, false, &ok);
+	if(!ok)
+		return;
+	int choice = choices.indexOf(pick);
+	auApp->AgentEncounterTestDriver(21, choice < 0 ? 0 : (quint32)choice);
 }
 
 void AuAgentEncounters::VekTarZone()
@@ -331,6 +363,33 @@ void AuAgentEncounters::VekTarZone()
 void AuAgentEncounters::VekTarDrone()
 {
 	auApp->AgentEncounterTestDriver(23, 0);
+}
+
+void AuAgentEncounters::ShroudHere()
+{
+	auApp->AgentEncounterTestDriver(24, 0);
+}
+
+void AuAgentEncounters::ShroudSetLevel()
+{
+	QStringList choices;
+	choices << "0" << "1" << "2" << "3" << "4" << "5" << "Seeded";
+	bool ok = false;
+	QString pick = QInputDialog::getItem(this, tr("Set Shroud Level"), tr("Level:"), choices, 0, false, &ok);
+	if(!ok)
+		return;
+	int choice = choices.indexOf(pick);
+	auApp->AgentEncounterTestDriver(25, choice < 0 ? 0 : (quint32)choice);
+}
+
+void AuAgentEncounters::ShroudTickNow()
+{
+	auApp->AgentEncounterTestDriver(26, 0);
+}
+
+void AuAgentEncounters::ShroudNodeKilled()
+{
+	auApp->AgentEncounterTestDriver(27, 0);
 }
 
 void AuAgentEncounters::Asteroid()

@@ -38,6 +38,25 @@ CREATE TABLE g_NextIds
 GRANT ALL ON g_NextIds TO audog;
 SELECT * from g_NextIds;
 
+CREATE TABLE g_Shroud
+(
+  sector_x                    integer NOT NULL,
+  sector_y                    integer NOT NULL,
+  sector_z                    integer NOT NULL,
+  level                       smallint NOT NULL,
+  changed                     date NOT NULL,
+  spread_block_until          date,
+  PRIMARY KEY (sector_x, sector_y, sector_z)
+);
+GRANT ALL ON g_Shroud TO audog;
+
+CREATE TABLE g_ShroudTick
+(
+  id                          smallint PRIMARY KEY,
+  tickday                     date NOT NULL
+);
+GRANT ALL ON g_ShroudTick TO audog;
+
 
 -- Established empires information.
 --DROP TABLE g_Empire;

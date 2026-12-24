@@ -1652,6 +1652,16 @@ public:
 		qint64 end = MAX(now, m_StunEndMs) + (qint64)(seconds * 1000.f);
 		m_StunEndMs = MIN(end, m_StunStartMs + (qint64)c_StunCapSec * 1000);
 	}
+	inline void StunAtLeast(float seconds)
+	{
+		qint64 now = QDateTime::currentMSecsSinceEpoch();
+		qint64 end = now + (qint64)(seconds * 1000.f);
+		if(end <= m_StunEndMs)
+			return;
+		if(now >= m_StunEndMs)
+			m_StunStartMs = now;
+		m_StunEndMs = end;
+	}
 
 	bool								m_Cloaked;
 	AuCloakStrain						m_CloakStrain;
@@ -1881,12 +1891,16 @@ public:
 	// Determine if a console is functioning for a given subsystem 'which'. It might be inoperative due to system damage.
 	virtual bool IsConsoleOperational(const AuSysId& sysId) const;
 
+	bool ShroudBlocksATC() const;
+
 	// Returns true if this ship is covered by ATC; it could be friendly or enemy.
 	// Ships at rest are not covered by ATC.
 	inline bool IsCoveredByATC() const
 	{
 		// Spacecraft inside other spacecraft are not covered by ATC.
 		if(IsInSpacecraft())
+			return false;
+		if(ShroudBlocksATC())
 			return false;
 		// A station provides ATC coverage that always includes itself.
 		if(IsSpaceStation())
@@ -3651,7 +3665,10 @@ public:
 	// Returns the number of seconds required.
 	quint16 RepairAll();
 	bool VekTarRenderRoll(const AuMatrix4x4& model, AuMatrix4x4& rolled) const;
-	void VekTarLancerRegenerate();
+	void VekTarRegenerate();
+	bool IsVekTarRaider() const;
+	void VekTarDestroyedInCombat();
+	bool VekTarCapitalStays(bool lifetime, const AuTime& last, const AuTime& now);
 
 	// Repair all damaged systems. Use whatever parts are needed from city's inventory.
 	// This is used in response to a bona fide repair offer. The city insured it had what was needed before it made the repair

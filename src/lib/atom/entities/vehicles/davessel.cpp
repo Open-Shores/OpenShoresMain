@@ -17,6 +17,7 @@
 #include "augame.h"
 #include "auscreport.h"
 #include "ausensorblip.h"
+#include "aushroud.h"
 #include "ausound.h"
 #include "ausphere.h"
 #include "autractorbeam.h"
@@ -6979,17 +6980,52 @@ quint32 DaVessel::RepairDamage(ROOMTYPE inRoomType, quint16 sightedPart, COMMODI
 	return 0;
 }
 
-#define VEKTAR_LANCER_REGEN_PERCENT 1
-
-void DaVessel::VekTarLancerRegenerate()
+bool DaVessel::IsVekTarRaider() const
 {
-	const DgData& gd = g_Au.LockDataForRead();
-	AuScPref lancerPref = gd.EmpirePreferredBlueprints(VEKTAR_Empire, AuScPrefs::SCROLE_Military);
-	g_Au.UnlockData();
-	if(lancerPref.Blueprints().empty() || lancerPref.Blueprints().first() != DesignId())
+	return IsVekTar() && DaSolarSystem::VekTarShipTypeOfDesign(DesignId()) == VEKTAR_Raider;
+}
+
+void DaVessel::VekTarDestroyedInCombat()
+{
+	if(!IsVekTar() || !IsNormal() || !IsPirateWithFreeWill())
+		return;
+	DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(FindEnvironmentAtom());
+	if(system && DaSolarSystem::VekTarShipTypeOfDesign(DesignId()) == VEKTAR_Dreadnought)
+		system->VekTarDreadnoughtLost(this);
+}
+
+bool DaVessel::VekTarCapitalStays(bool lifetime, const AuTime& last, const AuTime& now)
+{
+	if(!IsVekTar() || !VekTarRoster::IsCapital(DaSolarSystem::VekTarShipTypeOfDesign(DesignId())))
+		return false;
+	if(lifetime)
+		return CreatedTime().ElapsedMin() <= VEKTAR_CAPITAL_LIFE_MIN;
+	if(!last.IsNewPeriod(now, d_MSecPerMin, Id().GetID() ^ 0x2E4Bu))
+		return true;
+	DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(FindEnvironmentAtom());
+	return system && system->VekTarHeaviestEnemy(this, POSTURE_Berserk);
+}
+
+void DaVessel::VekTarRegenerate()
+{
+	m_DamageLock.lockForRead();
+	bool damaged = m_Damage.IsDamaged();
+	m_DamageLock.unlock();
+	if(!damaged)
 		return;
 
-	quint32 budget = DesignHitsTotal() * VEKTAR_LANCER_REGEN_PERCENT / 100;
+	int type = DaSolarSystem::VekTarShipTypeOfDesign(DesignId());
+	bool commanded = false;
+	if(VekTarRoster::CanBeCommanded(type) && IsPirateWithFreeWill())
+	{
+		DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(FindEnvironmentAtom());
+		commanded = system && system->VekTarCommanded(this);
+	}
+	int percent = VekTarRoster::RegenPercent(type, commanded);
+	if(!percent)
+		return;
+
+	quint32 budget = DesignHitsTotal() * percent / 100;
 	if(!budget)
 		budget = 1;
 
@@ -15518,7 +15554,25 @@ void DaVessel::Tock(const AuTime& last, const AuTime& now, const AuScripts& scri
 
 	if(IsVekTar() && last.IsNewPeriod(now, d_MSecPerMin, Id().GetID() ^ 0x1A7Cu))
 	{
-		VekTarLancerRegenerate();
+		VekTarRegenerate();
+		tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
+	}
+
+	if(IsVekTar() && IsInAnyScene() && IsPirateWithFreeWill() &&
+			last.IsNewPeriod(now, d_MSecPerMin*5, Id().GetID() ^ 0x3C5Au))
+	{
+		DaSolarSystem* launchSystem = dynamic_cast<DaSolarSystem*>(Parent());
+		if(launchSystem)
+			launchSystem->VekTarCarrierLaunch(this);
+		tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
+	}
+
+	if(IsVekTar() && IsInAnyScene() && IsPirateWithFreeWill() && MissionOrderType() == AuMissionOrder::Attack &&
+			last.IsNewPeriod(now, d_MSecPerMin*VEKTAR_BATTLESHIP_RETARGET_MIN, Id().GetID() ^ 0x6B1Du))
+	{
+		DaSolarSystem* huntSystem = dynamic_cast<DaSolarSystem*>(FindEnvironmentAtom());
+		if(huntSystem)
+			huntSystem->VekTarBattleshipRetarget(this);
 		tockTrans.Add(DtTockTransaction(__FILE__, __LINE__, now));
 	}
 
@@ -15648,17 +15702,19 @@ void DaVessel::Tock(const AuTime& last, const AuTime& now, const AuScripts& scri
 			else
 			{
 				// Ships live for up to an hour, only 15 minutes if they haven't moved.
-				if(PosChangeTime().ElapsedMin() > 15)
+				if(PosChangeTime().ElapsedMin() > 15 && !VekTarCapitalStays(false, last, now))
 				{
 					// Ship has not moved in 15 minutes.
 					qDebug() << "DaVessel::Tock" << Id() << Name() << "Pirate ship design" << DesignId()
+						<< VekTarRoster::TypeLogName(IsVekTar() ? DaSolarSystem::VekTarShipTypeOfDesign(DesignId()) : -1)
 						<< "hasn't moved in 15 minutes, scuttle in 3 min." << SubatomCount();
 					MissionScuttle(3 * 60);
 				}
-				else if(CreatedTime().ElapsedMin() > 60)
+				else if(CreatedTime().ElapsedMin() > 60 && !VekTarCapitalStays(true, last, now))
 				{
 					// Ship has been alive for an hour. This life limit insures no pirate ship survives forever.
 					qDebug() << "DaVessel::Tock" << Id() << Name() << "Pirate ship design" << DesignId()
+						<< VekTarRoster::TypeLogName(IsVekTar() ? DaSolarSystem::VekTarShipTypeOfDesign(DesignId()) : -1)
 						<< "alive for an hour, scuttle in 3 min." << SubatomCount();
 					MissionScuttle(3 * 60);
 				}
@@ -18417,6 +18473,13 @@ int DaVessel::MissionIsHarvestOperationComplete() const
 		result = 2;	// Current order is not a harvest operation.
 	m_MissionLock.unlock();
 	return result;
+}
+
+bool DaVessel::ShroudBlocksATC() const
+{
+	if(!AuShroud::On() || InArena() || InDesignEnvironment())
+		return false;
+	return ShroudLogic::BlocksATC(AuShroud::LevelAt(this));
 }
 
 void DaVessel::ATCContact(const DaSolarSystem* system)

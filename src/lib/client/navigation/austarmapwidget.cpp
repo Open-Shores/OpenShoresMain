@@ -12,6 +12,7 @@
 #include "auclientglobal.h"
 #include "auframe.h"
 #include "auglmodelmaker.h"
+#include "aushroudclient.h"
 #include "auview.h"
 #include "dagalaxy.h"
 #include "daperson.h"
@@ -2424,6 +2425,41 @@ void AuStarMapGL::initializeGL()
 	m_RenderInfo->re->glClearColor(0,0,0,1);
 }
 
+static void StarMapShroud(AuGLEffects& re, const AuMatrix4x4& mvp, GLuint tex)
+{
+	QList<AuShroudClientSeen> seen;
+	AuShroudClient::Seen(seen);
+	QList<AuScPoint> spots;
+	for(QList<AuShroudClientSeen>::const_iterator si = seen.cbegin(); si != seen.cend(); si++)
+		if((*si).m_Level >= 1)
+		{
+			QColor col;
+			col.setRgbF(.5f, .2f, .85f, .1f + .08f*(*si).m_Level);
+			spots.append(AuScPoint(AuPointTexN((*si).m_Loc,0,0,AuPoint(0,0,1)), 0, 0, 1400, col));
+		}
+	if(spots.isEmpty() || !tex)
+		return;
+	AuGLVAO vao;
+	vao.CreateForSpriteSizeColor(re, spots, GL_STREAM_DRAW);
+	if(!vao.VAO())
+		return;
+	re.GLSL().SpriteSizeColorShader().Select();
+	re.GLSL().SpriteSizeColorShader().SetProjectionModelView(mvp);
+	re.GLSL().SpriteSizeColorShader().SetTexture(tex);
+	re.glDepthMask(GL_FALSE);
+	re.glEnable(GL_BLEND);
+	re.glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+	re.glEnable(GL_PROGRAM_POINT_SIZE);
+	vao.SelectGL();
+	vao.DrawGL(GL_POINTS);
+	vao.DeselectGL();
+	vao.DeleteGL();
+	re.glDisable(GL_PROGRAM_POINT_SIZE);
+	re.glDepthMask(GL_TRUE);
+	re.glDisable(GL_BLEND);
+	re.GLSL().SpriteSizeColorShader().Deselect();
+}
+
 void AuStarMapGL::paintGL()
 {
 	if(m_RenderInfo && m_RenderInfo->re)
@@ -2549,6 +2585,14 @@ void AuStarMapGL::paintGL()
 
 			m_RenderInfo->re->GLSL().SpriteSizeColorShader().Deselect();
 		}
+	}
+
+	if(Galaxy() == ShoresOfHazeron)
+	{
+		if(!m_GalaxySpriteTex)
+			m_GalaxySpriteTex = m_RenderInfo->re->CreateTextureFromBitmap(STATIC_TEXTURE_ID, "SunGlow", ":data/txSunGlow.bmp",
+					GL_LINEAR, GL_LINEAR, false, 2);
+		StarMapShroud(*m_RenderInfo->re, mvp, m_GalaxySpriteTex);
 	}
 
 	// Render the good stuff.
