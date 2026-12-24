@@ -26079,7 +26079,7 @@ void DaSentient::DoOrderReport(DaVessel* ship)
 
 bool DaSentient::IsInScene(const DaPerson* sceneAtom, const AuPoint& cameraEnvLoc) const
 {
-	if(IsTurretPose() && m_Effects)
+	if(m_Effects && IsTurretPose())
 	{
 		// My effects are needed to see gun fire from my turret.
 		m_EffectsLock.lockForRead();

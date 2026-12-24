@@ -484,6 +484,62 @@ void DaAtom::TickOnClient(const AuElapsedTimer& last)
 
 // Move due to movement vector, i.e. gravity, inertia. This requires up-to-date environment query.
 // Movement is performed before moving subatoms due to EnvTransform.
+namespace
+{
+int StationRestSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIsSet("AU_STATION_REST") ?
+			qEnvironmentVariableIntValue("AU_STATION_REST") : 0;
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+struct StationRestStats
+{
+	QHash<AuId, int>					m_Rests;
+	quint64								m_Total = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local StationRestStats t_StationRest;
+
+void StationRestNote(const DaAtom* atom)
+{
+	StationRestStats& s = t_StationRest;
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	s.m_Total++;
+	s.m_Rests[atom->Id()]++;
+	if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "StationRest mode" << StationRestSetting() << "ships" << s.m_Rests.size() << "rests" << s.m_Total;
+		s.m_Rests.clear();
+		s.m_Total = 0;
+		s.m_Report.restart();
+	}
+}
+void StationRestDiag(const DaAtom* atom, const AuPoint& vector, const AuPoint& accel, bool inGravity, bool ground, bool water,
+		bool atmo, qint64 tickGapMs = -1)
+{
+	const DaVessel* ship = dynamic_cast<const DaVessel*>(atom);
+	if(!ship || !ship->IsSpaceStation())
+		return;
+	static thread_local QHash<AuId, qint64> s_Logged;
+	static thread_local int s_Lines = 0;
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	QHash<AuId, qint64>::iterator it = s_Logged.find(atom->Id());
+	if(it != s_Logged.end() && now - *it < 600000)
+		return;
+	if(s_Lines >= 400)
+		return;
+	s_Logged.insert(atom->Id(), now);
+	s_Lines++;
+	const char* blocker = ship->HoldsPositionAtRestBlocker();
+	qInfo() << "StationRestDiag ship" << atom->Id().GetID() << atom->Name() << "grav" << inGravity << "ground" << ground
+		<< "water" << water << "atmo" << atmo << "vec" << vector.Length() << "fuzzyZero" << vector.IsFuzzyZero() << "accel"
+		<< accel.Length() << "accelZero" << accel.IsZero() << "posAgeMs" << atom->PosChangeTime().elapsed() << "blocker"
+		<< (blocker ? blocker : "none") << "tickGapMs" << tickGapMs;
+}
+}
+
 void DaAtom::TickMovement(const AuElapsedTimer& last)
 {
 	if(IsAtRest())
@@ -501,6 +557,8 @@ void DaAtom::TickMovement(const AuElapsedTimer& last)
 	{
 		if(g_Au.m_LogMessages & LOG_Physics)
 			qDebug() << "DaAtom::TickMovement" << *this << "msElapsed" << msElapsed << "too long for movement";
+		if(StationRestSetting() == 2)
+			StationRestDiag(this, AuPoint(), AuPoint(), false, false, false, false, msElapsed);
 		return;
 	}
 
@@ -697,6 +755,9 @@ void DaAtom::TickMovement(const AuElapsedTimer& last)
 	// Atoms need this to nullify the gravity vector when they have moved on the ground.
 	FilterPostMoveVector(vector);
 
+	if(StationRestSetting() == 2)
+		StationRestDiag(this, vector, accel, IsInGravity(), IsTouchingGround(), IsInWater(), IsInAtmosphere());
+
 	if(!IsInGravity())
 	{
 		// In a weightless environ.
@@ -730,6 +791,17 @@ void DaAtom::TickMovement(const AuElapsedTimer& last)
 			bool r = PosChangeTime().ElapsedSec() > 1;
 			if(r)
 				SetAtRest();
+		}
+	}
+	else if(StationRestSetting() && vector.IsFuzzyZero() && accel.IsZero())
+	{
+		const DaVessel* ship = dynamic_cast<const DaVessel*>(this);
+		if(ship && ship->HoldsPositionAtRest() && PosChangeTime().ElapsedSec() > 1)
+		{
+			if(StationRestSetting() == 1)
+				SetAtRest();
+			else
+				StationRestNote(this);
 		}
 	}
 

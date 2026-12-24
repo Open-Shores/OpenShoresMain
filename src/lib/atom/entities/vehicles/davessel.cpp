@@ -16282,6 +16282,50 @@ bool DaVessel::ScuttleExcessStation()
 }
 
 // Breaks this ship free from AtRest state when appropriate.
+namespace
+{
+bool RpyTimerFix()
+{
+	static const int s_Setting = qEnvironmentVariableIntValue("AU_STATION_REST");
+	return s_Setting == 1 || s_Setting == 2;
+}
+}
+
+bool DaVessel::HoldsPositionAtRest() const
+{
+	return !HoldsPositionAtRestBlocker();
+}
+
+const char* DaVessel::HoldsPositionAtRestBlocker() const
+{
+	if(!IsSpaceStation())
+		return "notStation";
+	if(IsNew())
+		return "new";
+	if(IsInTow())
+		return "inTow";
+	if(IsMoored())
+		return "moored";
+	if(IsInSunSafeZone())
+		return "sunSafeZone";
+	if(InBlackHoleGravity())
+		return "blackHole";
+	if(HasRocketDrive())
+		return "rocketDrive";
+	if(GravityDriveState() != GD_On)
+		return "gdNotOn";
+	if(!GravityDriveWorking())
+		return "gdNotWorking";
+	if(m_Throttle || m_ThrustLateral || m_ThrustLong || m_ThrustVertical)
+		return "throttle";
+	const AuElapsedTimer rpy = RollPitchYawTime();
+	if(rpy.isValid() && rpy.elapsed() < 1000)
+		return "pilotInput";
+	if(IsTurning() || (m_wActions & ACT_Run))
+		return "turning";
+	return 0;
+}
+
 bool DaVessel::StartMoving()
 {
 	if(IsNew())
@@ -16337,7 +16381,8 @@ bool DaVessel::StartMoving()
 		return true;
 	}
 
-	if(RollPitchYawTime().elapsed() < 1000)
+	const AuElapsedTimer rpy = RollPitchYawTime();
+	if((!RpyTimerFix() || rpy.isValid()) && rpy.elapsed() < 1000)
 	{
 		// Pilot is maneuvering the ship.
 		ForceMotion();

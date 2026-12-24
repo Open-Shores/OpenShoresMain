@@ -16,15 +16,78 @@
 #include "daperson.h"
 #include "dasolarsystem.h"
 #include "dauniverse.h"
+#include <QElapsedTimer>
 #include <QVarLengthArray>
+#include <atomic>
+
+namespace
+{
+std::atomic<quint64> s_FindGen(1);
+
+struct FindMemoSlot
+{
+	const AuEther*						m_Ether;
+	quint64								m_Gen;
+	unsigned int						m_Id;
+	DaAtom*								m_Atom;
+};
+
+enum { c_FindMemoBits = 10 };
+thread_local FindMemoSlot t_FindMemo[1 << c_FindMemoBits];
+
+struct FindMemoStats
+{
+	quint64								m_Hits = 0;
+	quint64								m_Misses = 0;
+	quint64								m_Mismatches = 0;
+	QElapsedTimer						m_Report;
+};
+thread_local FindMemoStats t_FindMemoStats;
+
+int FindMemoSetting()
+{
+	static const int s_Setting = qEnvironmentVariableIntValue("AU_FIND_MEMO");
+	return (s_Setting == 1 || s_Setting == 2) ? s_Setting : 0;
+}
+
+void FindMemoBump()
+{
+	s_FindGen.fetch_add(1);
+}
+
+void FindMemoCheck(const FindMemoSlot& slot, const AuEther* ether, quint64 gen, unsigned int id, DaAtom* atom)
+{
+	FindMemoStats& s = t_FindMemoStats;
+	if(slot.m_Ether == ether && slot.m_Gen == gen && slot.m_Id == id)
+	{
+		s.m_Hits++;
+		if(slot.m_Atom != atom && s_FindGen.load() == gen && s.m_Mismatches++ < 50)
+			qWarning() << "FindMemo MISMATCH id" << id;
+	}
+	else
+		s.m_Misses++;
+	if(!s.m_Report.isValid())
+		s.m_Report.start();
+	else if(s.m_Report.elapsed() >= 60000)
+	{
+		qInfo() << "FindMemo mode" << FindMemoSetting() << "hits" << s.m_Hits << "misses" << s.m_Misses
+			<< "mismatches" << s.m_Mismatches;
+		s.m_Hits = 0;
+		s.m_Misses = 0;
+		s.m_Report.restart();
+	}
+}
+}
 
 AuEther::AuEther(const QString& name)
 {
+	FindMemoBump();
 	m_Name = name;
 }
 
 AuEther::AuEther(const char* file, int line)
 {
+	FindMemoBump();
 	m_Name = QObject::tr("%1:%2").arg(file).arg(line);
 }
 
@@ -137,6 +200,7 @@ void AuEther::DeleteEther()
 
 	m_DeleteLock.lockForWrite();
 	m_HashLock.lockForWrite();
+	FindMemoBump();
 
 	if(g_Au.m_LogMessages & LOG_Etherium)
 	{
@@ -313,6 +377,7 @@ void AuEther::AddAtomLocked(DaAtom* atom)
 void AuEther::AddAtom(DaAtom* atom)
 {
 	m_HashLock.lockForWrite();
+	FindMemoBump();
 	AddAtomLocked(atom);
 	m_HashLock.unlock();
 }
@@ -322,6 +387,7 @@ void AuEther::AddAtoms(const DaAtomList& atoms)
 	if(atoms.empty())
 		return;
 	m_HashLock.lockForWrite();
+	FindMemoBump();
 	for(DaAtomList::const_iterator ai = atoms.cbegin(); ai != atoms.cend(); ai++)
 		AddAtomLocked(*ai);
 	m_HashLock.unlock();
@@ -331,6 +397,7 @@ void AuEther::RemoveAtom(const AuId& remId, DaAtomList& removed)
 {
 	// Locate the atom to remove.
 	m_HashLock.lockForWrite();
+	FindMemoBump();
 	QHash<AuId, DaAtom*>::iterator ahi = m_AtomHash.find(remId);
 	if(ahi != m_AtomHash.end())
 	{
@@ -1067,6 +1134,16 @@ void AuEther::ResetAtomsToNormal()
 
 DaAtom* AuEther::FindAtom(const AuId& id) const
 {
+	int memo = FindMemoSetting();
+	quint64 gen = 0;
+	FindMemoSlot* slot = 0;
+	if(memo)
+	{
+		gen = s_FindGen.load(std::memory_order_acquire);
+		slot = &t_FindMemo[(id.GetID() * 2654435761u) >> (32 - c_FindMemoBits)];
+		if(memo == 1 && slot->m_Ether == this && slot->m_Gen == gen && slot->m_Id == id.GetID())
+			return slot->m_Atom;
+	}
 	DaAtom* atom = 0;
 	m_HashLock.lockForRead();
 	QHash<AuId, DaAtom*>::const_iterator ahi = m_AtomHash.find(id);
@@ -1079,6 +1156,18 @@ DaAtom* AuEther::FindAtom(const AuId& id) const
 			atom = *ahi;
 	}
 	m_HashLock.unlock();
+	if(memo)
+	{
+		if(memo == 2)
+			FindMemoCheck(*slot, this, gen, id.GetID(), atom);
+		if(atom)
+		{
+			slot->m_Ether = this;
+			slot->m_Gen = gen;
+			slot->m_Id = id.GetID();
+			slot->m_Atom = atom;
+		}
+	}
 	return atom;
 }
 

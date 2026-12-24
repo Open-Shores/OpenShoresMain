@@ -4575,6 +4575,9 @@ public:
 	// Returns true if I am set in motion.
 	virtual bool StartMoving();
 
+	bool HoldsPositionAtRest() const;
+	const char* HoldsPositionAtRestBlocker() const;
+
 	// Returns the time this ship will be ready to restore from stasis. Assumes caller has already checked to see if this ship is 
 	// in stasis.
 	virtual AuTime StasisReadyTime() const = 0;
