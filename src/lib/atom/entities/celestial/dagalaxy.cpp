@@ -1633,8 +1633,11 @@ QColor DaGalaxy::Color(const AuPoint& fLoc) const
 		m_GalaxyLock.unlock();
 
 		m_GalaxyLock.lockForWrite();
-		m_Image.load(s_Galaxy[m_Galaxy].m_ImageName);
+		if(m_Image.isNull())
+			m_Image.load(s_Galaxy[m_Galaxy].m_ImageName);
 		m_GalaxyLock.unlock();
+
+		m_GalaxyLock.lockForRead();
 	}
 
 	// Calculate scaling factor to convert between pixels and parsecs.

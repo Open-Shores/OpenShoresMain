@@ -71,8 +71,14 @@ public:
 		quint8							mat;
 		quint8							structure;
 		QVector<SurfTri>				tris;
+		double							gridX;
+		double							gridY;
+		double							gridCell;
+		int								gridN;
+		QVector<int>					gridStart;
+		QVector<int>					gridTris;
 
-		Piece() : radius(0), mat(0), structure(0) {}
+		Piece() : radius(0), mat(0), structure(0), gridX(0), gridY(0), gridCell(0), gridN(0) {}
 	};
 
 	struct Tube
@@ -131,7 +137,8 @@ public:
 	};
 
 	enum { KindDead = 0, KindMitre = 1, KindJunction = 2, KindArc = 3 };
-	enum { MaxComponentTris = 500000, MaxPieceTris = 500000, MaxJunctionGrid = 16 };
+	enum { MaxComponentTris = 500000, MaxPieceTris = 500000, MaxJunctionGrid = 16, GridSide = 64,
+			GridMinTris = 48 };
 
 	enum { AsphaltType = 20, ConcreteType = 21, AsphaltBridgeType = 22, ConcreteBridgeType = 23, AsphaltTunnelType = 24,
 			ConcreteTunnelType = 25 };
@@ -223,6 +230,7 @@ private:
 	int NodeFor(const AuRoadNetWorld& world, const AuGlobeLLF& ll, double msl, double width);
 	void AddMesh(const AuRoadNetWorld& world, int ci, const AuPoint& A, const AuPoint& B, const AuPoint& C, quint8 tex,
 			const QColor& paint, const AuPoint& facing, double extraLift, const AuPoint* uDir = 0);
+	static void BuildGrid(Piece& piece);
 	int NewPiece(const AuRoadNetWorld& world, const AuPoint& centerPlane, double msl, quint8 mat, quint8 structure);
 	void AddTop(const AuRoadNetWorld& world, int pi, int ci, const AuPoint& A, double hA, const AuPoint& B, double hB,
 			const AuPoint& C, double hC, quint8 tex, const QColor& paint);

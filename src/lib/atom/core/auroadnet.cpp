@@ -1394,7 +1394,61 @@ void AuRoadNet::Build(const AuRoadNetWorld& w, const QVector<RoadIn>& roads, qui
 				r = MAX(p.center.Distance(From2(p.frame, AuRoadV2(ti->x[k], ti->y[k]))), r);
 		p.radius = r + VergeFeet + 2;
 		p.center0 = w.LocOfLL(PointLL(w, p.center), 0.0);
+		BuildGrid(p);
 	}
+}
+
+void AuRoadNet::BuildGrid(Piece& p)
+{
+	p.gridN = 0;
+	p.gridStart.clear();
+	p.gridTris.clear();
+	if(p.tris.size() < GridMinTris)
+		return;
+	const double margin = VergeFeet + 1;
+	double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+	for(QVector<SurfTri>::const_iterator ti = p.tris.cbegin(); ti != p.tris.cend(); ti++)
+		for(int k = 0; k < 3; k++)
+		{
+			x0 = MIN(ti->x[k], x0);
+			y0 = MIN(ti->y[k], y0);
+			x1 = MAX(ti->x[k], x1);
+			y1 = MAX(ti->y[k], y1);
+		}
+	p.gridX = x0 - margin;
+	p.gridY = y0 - margin;
+	p.gridCell = MAX(MAX(x1 - x0, y1 - y0) + 2 * margin, 1.0) / GridSide;
+	p.gridStart.fill(0, GridSide * GridSide + 1);
+	QVector<int> next;
+	for(int pass = 0; pass < 2; pass++)
+	{
+		for(int ti = 0; ti < p.tris.size(); ti++)
+		{
+			const SurfTri& t = p.tris[ti];
+			const double tx0 = MIN(t.x[0], MIN(t.x[1], t.x[2])), tx1 = MAX(t.x[0], MAX(t.x[1], t.x[2]));
+			const double ty0 = MIN(t.y[0], MIN(t.y[1], t.y[2])), ty1 = MAX(t.y[0], MAX(t.y[1], t.y[2]));
+			const int cx0 = MAX((int)((tx0 - margin - p.gridX) / p.gridCell), 0);
+			const int cy0 = MAX((int)((ty0 - margin - p.gridY) / p.gridCell), 0);
+			const int cx1 = MIN((int)((tx1 + margin - p.gridX) / p.gridCell), GridSide - 1);
+			const int cy1 = MIN((int)((ty1 + margin - p.gridY) / p.gridCell), GridSide - 1);
+			for(int cy = cy0; cy <= cy1; cy++)
+				for(int cx = cx0; cx <= cx1; cx++)
+				{
+					if(!pass)
+						p.gridStart[cy * GridSide + cx + 1]++;
+					else
+						p.gridTris[next[cy * GridSide + cx]++] = ti;
+				}
+		}
+		if(!pass)
+		{
+			for(int i = 0; i < GridSide * GridSide; i++)
+				p.gridStart[i + 1] += p.gridStart[i];
+			p.gridTris.resize(p.gridStart.last());
+			next = p.gridStart;
+		}
+	}
+	p.gridN = GridSide;
 }
 
 bool AuRoadNet::SurfaceAt(const AuRoadNetWorld& w, const AuGlobeLL& ll, float& alt, quint8& mat, bool& onSurface,
@@ -1422,9 +1476,19 @@ bool AuRoadNet::SurfaceAt(const AuRoadNetWorld& w, const AuGlobeLL& ll, float& a
 		if(p3.Distance2(p.center) > p.radius * p.radius)
 			continue;
 		AuRoadV2 q = To2(p.frame, p3);
-		for(QVector<SurfTri>::const_iterator ti = p.tris.cbegin(); ti != p.tris.cend(); ti++)
+		int from = 0, to = p.tris.size();
+		if(p.gridN)
 		{
-			const SurfTri& t = *ti;
+			const double gx = (q.x - p.gridX) / p.gridCell, gy = (q.y - p.gridY) / p.gridCell;
+			if(!(gx >= 0 && gy >= 0 && gx < p.gridN && gy < p.gridN))
+				continue;
+			const int cell = (int)gy * p.gridN + (int)gx;
+			from = p.gridStart[cell];
+			to = p.gridStart[cell + 1];
+		}
+		for(int ti = from; ti < to; ti++)
+		{
+			const SurfTri& t = p.tris[p.gridN ? p.gridTris[ti] : ti];
 			AuRoadV2 a(t.x[0], t.y[0]);
 			AuRoadV2 b(t.x[1], t.y[1]);
 			AuRoadV2 c(t.x[2], t.y[2]);
