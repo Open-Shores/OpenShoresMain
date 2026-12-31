@@ -4932,6 +4932,16 @@ DaStar* DaAtom::FindStar() const
 
 DaAtom* DaAtom::FindNormalSubatomId(const AuId& id) const
 {
+	static const bool s_ChatFast = qEnvironmentVariableIntValue("AU_CHAT_FAST") > 0;
+	if(s_ChatFast)
+	{
+		const AuEther* ether = Ether();
+		DaAtom* atom = ether ? ether->FindAtom(id) : 0;
+		if(!atom)
+			return 0;
+		if(atom->ParentId() == Id())
+			return atom->IsNormal() ? atom : 0;
+	}
 	DaAtomList subs;
 	ListNormalSubatoms(subs);
 	return subs.FindId(id);

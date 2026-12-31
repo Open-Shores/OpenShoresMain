@@ -25,6 +25,7 @@
 #include <QElapsedTimer>
 #include <QThread>
 
+class AuAtomPos;
 class AuEther;
 class DaUniverse;
 class DgData;
@@ -403,10 +404,15 @@ private:
 	void LoadScDesigns();
 	void LoadScExchange();
 	bool OpenDatabase(QSqlDatabase& db);
+	bool DeleteAtoms(QSqlDatabase& db, AuIdList deletedAtomIds);
+	bool StoreDepartures(QSqlDatabase& db, AuEther& ether, const QList<AuTravelAtom>& travelers, const AuIdList& deletedAtomIds);
+	bool StoreTraveler(QSqlDatabase& db, const AuTravelAtom& traveler, const AuAtomPos* travelPos);
 	void ProvideCityReports();
 	void StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAtom>& atomsDeparted, QList<AuSpawnAtom>& atomsSpawned,
-			QList<AuHengeTeleportAtom>& atomsHengeTeleported);
-	bool StoreDatabase();
+			QList<AuHengeTeleportAtom>& atomsHengeTeleported, bool handoffOnly);
+	bool HandoffAtomIds(QSqlDatabase& db, const AuIdList& roots, QSet<AuId>& ids);
+	bool StoreDatabase(bool handoffOnly = false);
+	void SaveArrivedSoon(const AuId& id);
 	bool StoreDesigns();
 	void NotifyDesignsDeactivated(const QList<quint32>& scDesigns, const QList<quint32>& itDesigns,
 			const QList<quint32>& bdDesigns);
@@ -434,6 +440,7 @@ private:
 private:
 	DBSTATUS				m_eDbStatus;
 	bool					m_FirstSave;	// true until first save is completed.
+	AuIdList				m_ArrivedAtoms;
 	AuElapsedTimer			m_LastSave;
 	QAtomicInteger<qint64>	m_LastCommitMs;
 	QAtomicInteger<qint64>	m_StoreStartedMs;
@@ -441,6 +448,8 @@ private:
 	QAtomicInteger<int>		m_SaveNowAsked;
 	QAtomicInteger<int>		m_CancelAsked;
 	bool					m_SaveBroken;
+	bool					m_HandoffStored;
+	int						m_HandoffTries;
 	bool					m_SaveCanceled;
 	QSemaphore				m_semAlive;		// To know when I'm supposed to die.
 	Qt::HANDLE				m_ThreadId;

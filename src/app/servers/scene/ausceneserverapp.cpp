@@ -5494,6 +5494,16 @@ void AuSceneServerApp::Chat(const AuCommPacket& msg, bool propagateUp)
 			// Otherwise, an atom cannot open a channel in response to receiving a message or we lock up.
 			unordered_multimap<QString, AuCommChannelConnection, AuStringHash>& commChannels = g_Au.LockAtomCommChannels();
 			int channelCount = commChannels.size();
+			static const bool s_ChatFast = qEnvironmentVariableIntValue("AU_CHAT_FAST") > 0;
+			AuIdList listeners;
+			if(s_ChatFast)
+			{
+				typedef unordered_multimap<QString, AuCommChannelConnection, AuStringHash>::const_iterator ChannelIterator;
+				std::pair<ChannelIterator, ChannelIterator> open = commChannels.equal_range(msg.ChannelName());
+				for(ChannelIterator oi = open.first; oi != open.second; oi++)
+					listeners.append((*oi).second.m_idAtom);
+				channelCount = listeners.count();
+			}
 			g_Au.UnlockAtomCommChannels();
 
 			// 'countSupplied' is used when loading and unloading crew and passengers so multiple cities can take a crack at
@@ -5502,19 +5512,25 @@ void AuSceneServerApp::Chat(const AuCommPacket& msg, bool propagateUp)
 			for(int channelIndex=0; channelIndex < channelCount; channelIndex++)
 			{
 				AuId channelAtomId;	// Atom listening on the channel.
-				unordered_multimap<QString, AuCommChannelConnection, AuStringHash>& commChannels = g_Au.LockAtomCommChannels();
-				channelCount = commChannels.size();		// Update channel count.
-				if(channelIndex < channelCount)
+				if(s_ChatFast)
+					channelAtomId = listeners.at(channelIndex);
+				else
 				{
-					// Channel index is still within the limits of the open channels array.
-					// Position the iterator at the index.
-					unordered_multimap<QString, AuCommChannelConnection, AuStringHash>::const_iterator ci = commChannels.begin();
-					for(int chani=0; chani<channelIndex; chani++, ci++);
+					unordered_multimap<QString, AuCommChannelConnection, AuStringHash>& commChannels = g_Au.LockAtomCommChannels();
+					channelCount = commChannels.size();		// Update channel count.
+					if(channelIndex < channelCount)
+					{
+						// Channel index is still within the limits of the open channels array.
+						// Position the iterator at the index.
+						unordered_multimap<QString, AuCommChannelConnection, AuStringHash>::const_iterator ci =
+								commChannels.begin();
+						for(int chani=0; chani<channelIndex; chani++, ci++);
 
-					if((*ci).first == msg.ChannelName())
-						channelAtomId = (*ci).second.m_idAtom;
+						if((*ci).first == msg.ChannelName())
+							channelAtomId = (*ci).second.m_idAtom;
+					}
+					g_Au.UnlockAtomCommChannels();
 				}
-				g_Au.UnlockAtomCommChannels();
 				if(channelAtomId.IsNull())
 					continue;
 				if(channelAtomId == msg.FromId())

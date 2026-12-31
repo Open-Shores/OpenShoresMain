@@ -238,6 +238,8 @@ DtDb::DtDb(QObject* parent) : QThread(parent), m_semAlive(1)
 	m_FailedSaves = 0;
 	m_SaveNowAsked = 0;
 	m_CancelAsked = 0;
+	m_HandoffStored = false;
+	m_HandoffTries = 0;
 	m_SaveCanceled = false;
 	m_semAlive.acquire(1);			// I live...
 	m_ThreadId = 0;
@@ -403,6 +405,8 @@ void DtDb::run()
 						g_AuDb.m_muAtomTransactions.lock();
 						bool hasCrit = g_AuDb.m_HasCriticalUpdates;
 						g_AuDb.m_HasCriticalUpdates = false;
+						bool hasHandoff = g_AuDb.m_HasHandoffUpdates;
+						g_AuDb.m_HasHandoffUpdates = false;
 						g_AuDb.m_muAtomTransactions.unlock();
 						bool askedNow = m_SaveNowAsked.fetchAndStoreRelaxed(0) != 0;
 						if(askedNow)
@@ -451,6 +455,25 @@ void DtDb::run()
 									g_AuDb.PostCriticalUpdates();
 								for(AuIdList::const_iterator si = saved.cbegin(); si != saved.cend(); si++)
 									emit RevokedSystemSaved(*si);
+							}
+						}
+						else if(hasHandoff)
+						{
+							m_StoreStartedMs.storeRelaxed(QDateTime::currentMSecsSinceEpoch());
+							bool committed = StoreDatabase(true);
+							m_StoreStartedMs.storeRelaxed(0);
+							if(committed)
+								m_HandoffTries = 0;
+							else if(++m_HandoffTries < 5)
+							{
+								qWarning("HandoffSave not committed, trying again (%d).", m_HandoffTries);
+								g_AuDb.PostHandoffUpdates();
+							}
+							else
+							{
+								m_HandoffTries = 0;
+								qWarning("HandoffSave not committed, saving everything instead.");
+								g_AuDb.PostCriticalUpdates();
 							}
 						}
 						else if(g_Au.IsSceneWorker() && g_AuDb.HasDesignTransactions())
@@ -535,7 +558,66 @@ void DtDb::run()
 	//qDebug("DtDb::run - finished");
 }
 
-bool DtDb::StoreDatabase()
+void DtDb::SaveArrivedSoon(const AuId& id)
+{
+	m_muAtomTransactions.lock();
+	m_ArrivedAtoms.AddIfUnique(id);
+	m_muAtomTransactions.unlock();
+	g_AuDb.PostHandoffUpdates();
+}
+
+bool DtDb::HandoffAtomIds(QSqlDatabase& db, const AuIdList& roots, QSet<AuId>& ids)
+{
+	AuEther& ether = g_Au.LockEtheriumDelete();
+	DaUniverse* universe = ether.FindUniverse();
+	for(AuIdList::const_iterator it = roots.cbegin(); universe && it != roots.cend(); it++)
+	{
+		DaAtom* root = universe->FindLiveIdRecursive(*it);
+		if(!root)
+			continue;
+		DaAtomList aboard;
+		aboard.append(root);
+		root->ListSubatomsRecursive(aboard);
+		for(DaAtomList::const_iterator ai = aboard.cbegin(); ai != aboard.cend(); ai++)
+			ids.insert((*ai)->Id());
+	}
+	g_Au.UnlockEtheriumDelete();
+	if(ids.isEmpty())
+		return true;
+
+	QStringList idText;
+	for(QSet<AuId>::const_iterator it = ids.cbegin(); it != ids.cend(); it++)
+		idText.append(QString::number((*it).GetID()));
+	QSqlQuery q(QString(), db);
+	if(!q.exec(QString("WITH RECURSIVE t(id) AS (SELECT unnest('{%1}'::bigint[]) UNION SELECT a.id FROM a_Atom a JOIN t "
+			"ON a.idp = t.id) SELECT id FROM t;").arg(idText.join(','))))
+	{
+		qWarning("DtDb::HandoffAtomIds FAILED '%s'", (const char*)q.lastError().text().toLatin1());
+		return false;
+	}
+	AuIdList left;
+	while(q.next())
+	{
+		AuId id(q.value(0).toUInt());
+		if(!ids.contains(id))
+			left.append(id);
+	}
+
+	const QSet<AuId> added = g_AuDb.PendingAddedAtoms();
+	AuEther& ether2 = g_Au.LockEtheriumDelete();
+	for(AuIdList::const_iterator it = left.cbegin(); it != left.cend(); it++)
+	{
+		ids.insert(*it);
+		const DaAtom* atom = ether2.FindAtom(*it);
+		for(const DaAtom* parent = atom ? atom->Parent() : 0; parent; parent = parent->Parent())
+			if(added.contains(parent->Id()))
+				ids.insert(parent->Id());
+	}
+	g_Au.UnlockEtheriumDelete();
+	return true;
+}
+
+bool DtDb::StoreDatabase(bool handoffOnly)
 {
 	QSqlDatabase db = QSqlDatabase::database("AuUniverse", false);
 	if(!OpenDatabase(db))
@@ -591,7 +673,16 @@ bool DtDb::StoreDatabase()
 	StoreEmpires(db, empiresChanged);					// Insert/Update empires.
 	StoreSpecies(db, speciesChanged);					// Insert/Update species.
 	StoreStories(db, storiesChanged, storiesDeleted);	// Insert/Update stories.
-	StoreAtoms(db, sectorsAdded, atomsDeparted, atomsSpawned, atomsHengeTeleported);		// Insert/Update/Delete atoms.
+	if(handoffOnly && (!db.commit() || !db.transaction()))
+	{
+		QSqlError err = db.lastError();
+		qWarning("DtDb::StoreDatabase HANDOFF COMMIT FAILED. '%s'", (const char*)err.text().toLatin1());
+		db.rollback();
+		db.close();
+		return false;
+	}
+	m_HandoffStored = false;
+	StoreAtoms(db, sectorsAdded, atomsDeparted, atomsSpawned, atomsHengeTeleported, handoffOnly);
 
 	// Commit our SQL batch.
 	if(m_SaveCanceled)
@@ -606,6 +697,11 @@ bool DtDb::StoreDatabase()
 		db.rollback();
 		qWarning("DtDb::StoreDatabase COMMIT FAILED. A statement batch failed, rolled back.");
 	}
+	else if(handoffOnly)
+	{
+		if(!m_HandoffStored)
+			db.rollback();
+	}
 	else if(!db.commit())
 	{
 		committed = false;
@@ -619,7 +715,11 @@ bool DtDb::StoreDatabase()
 	{
 		quint64 saveStmt = 0, saveVer = 0, saveMis = 0;
 		AuDbStmt::Counts(saveStmt, saveVer, saveMis);
-		if(saveStmt != saveStmt0 || !committed)
+		if(handoffOnly)
+			g_Au.Log(QString("HandoffSave travelers %1 spawned %2 henge %3 committed %4 statements %5 seconds %6")
+				.arg(atomsDeparted.count()).arg(atomsSpawned.count()).arg(atomsHengeTeleported.count())
+				.arg(committed ? 1 : 0).arg(saveStmt - saveStmt0).arg(saveTimer.elapsed() / 1000.0, 0, 'f', 1));
+		else if(saveStmt != saveStmt0 || !committed)
 			g_Au.Log(QString("SaveFast onetrip %1 sharedlast %2 committed %3 statements %4 verified %5 mismatched %6 "
 				"seconds %7 batch %8 trips %9").arg(AuDbStmt::OneTrip() ? 1 : 0).arg(AuDbStmt::SharedLast() ? 1 : 0)
 				.arg(committed ? 1 : 0).arg(saveStmt - saveStmt0).arg(saveVer - saveVer0).arg(saveMis - saveMis0)
@@ -2097,13 +2197,159 @@ void DtDb::StoreBdExchange(QSqlDatabase& db)
 	}
 }
 
-void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAtom>& atomsDeparted,
-		QList<AuSpawnAtom>& atomsSpawned, QList<AuHengeTeleportAtom>& atomsHengeTeleported)
+bool DtDb::StoreTraveler(QSqlDatabase& db, const AuTravelAtom& traveler, const AuAtomPos* travelPos)
 {
+	if(traveler.IsGalaxyLoc())
+	{
+		QString stp = QString("UPDATE a_Atom SET idp=?, locx=?,locy=?,locz=?, rotx=?,roty=?,rotz=? WHERE id=%1;")
+			.arg(traveler.m_Traveler.GetID());
+		QSqlQuery qtp(db);
+		qtp.prepare(stp);
+		qtp.addBindValue(traveler.m_DestSystem.GetID());
+		qtp.addBindValue(0);
+		qtp.addBindValue(0);
+		qtp.addBindValue(FeetPerSolarSystem()/2);
+		qtp.addBindValue(0);
+		qtp.addBindValue(0);
+		qtp.addBindValue(0);
+		if(!qtp.exec())
+		{
+			qWarning() << "DtDb::StoreAtoms - UPDATE galaxyLoc traveler atom FAILED" << stp;
+			return false;
+		}
+	}
+	else if(travelPos)
+	{
+		AuAtomPos tp(*travelPos);
+		AuPoint loc(tp.Translation()), rot(tp.Rotation());
+		QString stp = QString("UPDATE a_Atom SET idp=?, locx=?,locy=?,locz=?, rotx=?,roty=?,rotz=? WHERE id=%1;")
+			.arg(traveler.m_Traveler.GetID());
+		QSqlQuery qtp(db);
+		qtp.prepare(stp);
+		qtp.addBindValue(traveler.m_DestSystem.GetID());
+		qtp.addBindValue(loc.x);
+		qtp.addBindValue(loc.y);
+		qtp.addBindValue(loc.z);
+		qtp.addBindValue(rot.x);
+		qtp.addBindValue(rot.y);
+		qtp.addBindValue(rot.z);
+		if(!qtp.exec())
+		{
+			qWarning() << "DtDb::StoreAtoms - UPDATE dead-heading traveler atom FAILED" << stp;
+			return false;
+		}
+	}
+	else
+	{
+		QString stp = QString("UPDATE a_Atom SET idp=%2 WHERE id=%1;")
+			.arg(traveler.m_Traveler.GetID())
+			.arg(traveler.m_DestSystem.GetID());
+		QSqlQuery qtp(db);
+		qtp.prepare(stp);
+		if(!qtp.exec())
+		{
+			qWarning() << "DtDb::StoreAtoms - UPDATE traveler atom FAILED" << stp;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool DtDb::DeleteAtoms(QSqlDatabase& db, AuIdList deletedAtomIds)
+{
+	bool stored = true;
+	while(!deletedAtomIds.isEmpty())
+	{
+		QString sqa("DELETE FROM a_Atom WHERE");
+		QString delid;
+		int delCount = 1000;
+		while(!deletedAtomIds.isEmpty() && delCount--)
+		{
+			AuId id = deletedAtomIds.takeFirst();
+
+			if(!delid.isEmpty())
+			{
+				sqa += " OR";
+			}
+
+			delid = QVariant(id.GetID()).toString();
+			sqa += " id=" + delid;
+		}
+		sqa += ";";
+
+		QSqlQuery qdela(db);
+		qdela.prepare(sqa);
+		if(!qdela.exec())
+		{
+			qWarning("DtDb::StoreAtoms - DELETE FAILED '%s'", (const char*)sqa.toLatin1());
+			stored = false;
+		}
+	}
+	return stored;
+}
+
+bool DtDb::StoreDepartures(QSqlDatabase& db, AuEther& ether, const QList<AuTravelAtom>& travelers,
+		const AuIdList& deletedAtomIds)
+{
+	for(QList<AuTravelAtom>::const_iterator it = travelers.cbegin(); it != travelers.cend(); it++)
+	{
+		DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(ether.FindNormalAtom((*it).m_OrigSystem));
+		DaAtom* trav = system ? system->FindLiveIdRecursive((*it).m_Traveler) : 0;
+		if(!trav || !trav->IsTraveling())
+			continue;
+		const AuAtomPos tp(trav->TravelPos());
+		if(!StoreTraveler(db, *it, tp.ParentId() == (*it).m_DestSystem ? &tp : 0))
+			return false;
+	}
+	return DeleteAtoms(db, deletedAtomIds);
+}
+
+void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAtom>& atomsDeparted,
+		QList<AuSpawnAtom>& atomsSpawned, QList<AuHengeTeleportAtom>& atomsHengeTeleported, bool handoffOnly)
+{
+	QList<AuTravelAtom> departTravelers;
+	QList<AuSpawnAtom> spawnAtoms;
+	QList<AuHengeTeleportAtom> departingHengeTeleport;
+	QSet<AuId> handoffIds;
+	AuIdList arrivedAtoms;
+	if(handoffOnly)
+	{
+		AuIdList roots;
+		m_muAtomTransactions.lock();
+		departTravelers.swap(m_DepartingTravelers);
+		spawnAtoms.swap(m_SpawningAtoms);
+		departingHengeTeleport.swap(m_DepartingHengeTeleport);
+		arrivedAtoms.swap(m_ArrivedAtoms);
+		m_muAtomTransactions.unlock();
+		if(departTravelers.isEmpty() && spawnAtoms.isEmpty() && departingHengeTeleport.isEmpty() && arrivedAtoms.isEmpty())
+			return;
+		roots = arrivedAtoms;
+
+		for(QList<AuTravelAtom>::const_iterator it = departTravelers.cbegin(); it != departTravelers.cend(); it++)
+			roots.append((*it).m_Traveler);
+		for(QList<AuSpawnAtom>::const_iterator it = spawnAtoms.cbegin(); it != spawnAtoms.cend(); it++)
+			roots.append((*it).m_Person);
+		for(QList<AuHengeTeleportAtom>::const_iterator it = departingHengeTeleport.cbegin();
+				it != departingHengeTeleport.cend(); it++)
+			roots.append((*it).m_TeleportId);
+		if(!HandoffAtomIds(db, roots, handoffIds))
+		{
+			m_muAtomTransactions.lock();
+			m_DepartingTravelers = departTravelers + m_DepartingTravelers;
+			m_SpawningAtoms = spawnAtoms + m_SpawningAtoms;
+			m_DepartingHengeTeleport = departingHengeTeleport + m_DepartingHengeTeleport;
+			for(AuIdList::const_iterator it = arrivedAtoms.cbegin(); it != arrivedAtoms.cend(); it++)
+				m_ArrivedAtoms.AddIfUnique(*it);
+			m_muAtomTransactions.unlock();
+			m_SaveCanceled = true;
+			return;
+		}
+	}
+
 	// Test the lists of added, changed, and deleted atoms.
 	g_AuDb.m_muAtomTransactions.lock();
 	m_muAtomTransactions.lock();
-	if(g_AuDb.m_AddedAtomIds.isEmpty() &&
+	if(!handoffOnly && g_AuDb.m_AddedAtomIds.isEmpty() &&
 			g_AuDb.m_ChangedAtomIds.isEmpty() &&
 			g_AuDb.m_DeletedAtomIds.isEmpty() &&
 			g_AuDb.m_DepartedAtoms.isEmpty() &&
@@ -2118,24 +2364,31 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 
 	// Grab copies of the lists of atom ids that need to be updated.
 	g_Au.NextDbChangeGeneration();
-	AuIdList addedAtomIds(g_AuDb.m_AddedAtomIds);
-	g_AuDb.m_AddedAtomIds.clear();
-	AuIdList changedAtomIds(g_AuDb.m_ChangedAtomIds);
-	g_AuDb.m_ChangedAtomIds.clear();
-	g_AuDb.m_ChangedAtomSet.clear();
-	AuIdList deletedAtomIds(g_AuDb.m_DeletedAtomIds);
-	g_AuDb.m_DeletedAtomIds.clear();
-	AuIdList departedAtoms(g_AuDb.m_DepartedAtoms);
-	g_AuDb.m_DepartedAtoms.clear();
+	AuIdList addedAtomIds;
+	AuIdList changedAtomIds;
+	AuIdList deletedAtomIds;
+	AuIdList departedAtoms;
+	if(!handoffOnly)
+	{
+		addedAtomIds = g_AuDb.m_AddedAtomIds;
+		g_AuDb.m_AddedAtomIds.clear();
+		changedAtomIds = g_AuDb.m_ChangedAtomIds;
+		g_AuDb.m_ChangedAtomIds.clear();
+		g_AuDb.m_ChangedAtomSet.clear();
+		deletedAtomIds = g_AuDb.m_DeletedAtomIds;
+		g_AuDb.m_DeletedAtomIds.clear();
+		departedAtoms = g_AuDb.m_DepartedAtoms;
+		g_AuDb.m_DepartedAtoms.clear();
+		departTravelers.swap(m_DepartingTravelers);
+		spawnAtoms.swap(m_SpawningAtoms);
+		departingHengeTeleport.swap(m_DepartingHengeTeleport);
+		m_ArrivedAtoms.clear();
+	}
 	m_SaveCanceled = false;
-	QList<AuTravelAtom> departTravelers(m_DepartingTravelers);
-	m_DepartingTravelers.clear();
-	QList<AuSpawnAtom> spawnAtoms(m_SpawningAtoms);
-	m_SpawningAtoms.clear();
-	QList<AuHengeTeleportAtom> departingHengeTeleport(m_DepartingHengeTeleport);
-	m_DepartingHengeTeleport.clear();
 	m_muAtomTransactions.unlock();
 	g_AuDb.m_muAtomTransactions.unlock();
+	if(handoffOnly)
+		g_AuDb.TakeAtomTransactions(handoffIds, addedAtomIds, changedAtomIds, deletedAtomIds);
 
 	// Atoms are needed for Inserts and Updates.
 	AuEther& ether = g_Au.LockEtheriumDelete();
@@ -2294,6 +2547,12 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 	}
 	if(!m_SaveCanceled)
 		m_SaveBroken = !batch.Finish();
+	if(handoffOnly && !m_SaveCanceled)
+	{
+		m_HandoffStored = !m_SaveBroken && StoreDepartures(db, ether, departTravelers, deletedAtomIds) && db.commit();
+		if(!m_HandoffStored)
+			m_SaveCanceled = true;
+	}
 
 	if(m_SaveCanceled)
 	{
@@ -2303,6 +2562,8 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		m_DepartingTravelers = departTravelers + m_DepartingTravelers;
 		m_SpawningAtoms = spawnAtoms + m_SpawningAtoms;
 		m_DepartingHengeTeleport = departingHengeTeleport + m_DepartingHengeTeleport;
+		for(AuIdList::const_iterator it = arrivedAtoms.cbegin(); it != arrivedAtoms.cend(); it++)
+			m_ArrivedAtoms.AddIfUnique(*it);
 		m_muAtomTransactions.unlock();
 		return;
 	}
@@ -2474,7 +2735,8 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		// This can occur when a solar system assignment is revoked by the manager.
 		if(g_Au.m_LogMessages & LOG_Database)
 			g_Au.Log("DtDb::StoreAtoms - RemoveGamePiecesFromStarField");
-		pUniverse->RemoveGamePiecesFromStarField();
+		if(!handoffOnly)
+			pUniverse->RemoveGamePiecesFromStarField();
 		if(g_Au.m_LogMessages & LOG_Database)
 			g_Au.Log("DtDb::StoreAtoms - RemoveGamePiecesFromStarField done");
 	}
@@ -2509,6 +2771,8 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		}
 	}
 	g_Au.UnlockEtheriumDelete();
+	if(handoffOnly)
+		return;
 
 	// Traveling atoms know the parent id of their destination. We must update them now because their current transform is
 	// relative to the nu parent atom but they were still subordinate to their origin atom when they were last updated.
@@ -2516,51 +2780,8 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 		qDebug() << "DtDb::StoreAtoms departed travelers" << atomsDeparted.count();
 	for(QList<AuTravelAtom>::const_iterator tpi = atomsDeparted.cbegin(); tpi != atomsDeparted.cend(); tpi++)
 	{
-		if((*tpi).IsGalaxyLoc())
-		{
-			//qDebug() << "DtDb::StoreAtoms atom departed" << (*tpi).m_Traveler << "sysId" << (*tpi).m_DestSystem;
-			QString stp = QString("UPDATE a_Atom SET idp=?, locx=?,locy=?,locz=?, rotx=?,roty=?,rotz=? WHERE id=%1;")
-				.arg((*tpi).m_Traveler.GetID());
-			QSqlQuery qtp(db);
-			qtp.prepare(stp);
-			qtp.addBindValue((*tpi).m_DestSystem.GetID());
-			qtp.addBindValue(0);
-			qtp.addBindValue(0);
-			qtp.addBindValue(FeetPerSolarSystem()/2);
-			qtp.addBindValue(0);
-			qtp.addBindValue(0);
-			qtp.addBindValue(0);
-			if(!qtp.exec())
-				qWarning() << "DtDb::StoreAtoms - UPDATE galaxyLoc traveler atom FAILED" << stp;
-		}
-		else if(travelPositions.contains((*tpi).m_Traveler))
-		{
-			AuAtomPos tp(travelPositions.value((*tpi).m_Traveler));
-			AuPoint loc(tp.Translation()), rot(tp.Rotation());
-			QString stp = QString("UPDATE a_Atom SET idp=?, locx=?,locy=?,locz=?, rotx=?,roty=?,rotz=? WHERE id=%1;")
-				.arg((*tpi).m_Traveler.GetID());
-			QSqlQuery qtp(db);
-			qtp.prepare(stp);
-			qtp.addBindValue((*tpi).m_DestSystem.GetID());
-			qtp.addBindValue(loc.x);
-			qtp.addBindValue(loc.y);
-			qtp.addBindValue(loc.z);
-			qtp.addBindValue(rot.x);
-			qtp.addBindValue(rot.y);
-			qtp.addBindValue(rot.z);
-			if(!qtp.exec())
-				qWarning() << "DtDb::StoreAtoms - UPDATE dead-heading traveler atom FAILED" << stp;
-		}
-		else
-		{
-			QString stp = QString("UPDATE a_Atom SET idp=%2 WHERE id=%1;")
-				.arg((*tpi).m_Traveler.GetID())
-				.arg((*tpi).m_DestSystem.GetID());
-			QSqlQuery qtp(db);
-			qtp.prepare(stp);
-			if(!qtp.exec())
-				qWarning() << "DtDb::StoreAtoms - UPDATE traveler atom FAILED" << stp;
-		}
+		QMap<AuId, AuAtomPos>::const_iterator tp = travelPositions.constFind((*tpi).m_Traveler);
+		StoreTraveler(db, *tpi, tp == travelPositions.constEnd() ? 0 : &(*tp));
 	}
 
 	// Update parent ids of atoms that have departed. The nu parent id is zero when admin teleporting and spawning.
@@ -2580,33 +2801,7 @@ void DtDb::StoreAtoms(QSqlDatabase& db, AuIdList& sectorsAdded, QList<AuTravelAt
 	{
 		if(g_Au.m_LogMessages & LOG_Database)
 			g_Au.Log(QString("DELETE %1 atoms").arg(deletedAtomIds.count()));
-		while(!deletedAtomIds.isEmpty())
-		{
-			// Build a query for a batch of the atoms that we need to delete, up to 1000 per batch.
-			QString sqa("DELETE FROM a_Atom WHERE");
-			QString delid;
-			int delCount = 1000;									// We will delete in batches of 1000 max.
-			while(!deletedAtomIds.isEmpty() && delCount--)
-			{
-				AuId id = deletedAtomIds.takeFirst();
-
-				if(!delid.isEmpty())
-				{
-					// OR additional Id's after the first.
-					sqa += " OR";
-				}
-
-				delid = QVariant(id.GetID()).toString();
-				sqa += " id=" + delid;
-			}
-			sqa += ";";
-
-			// Run the delete atom query.
-			QSqlQuery qdela(db);
-			qdela.prepare(sqa);
-			if(!qdela.exec())
-				qWarning("DtDb::StoreAtoms - DELETE FAILED '%s'", (const char*)sqa.toLatin1());
-		}
+		DeleteAtoms(db, deletedAtomIds);
 		if(g_Au.m_LogMessages & LOG_Database)
 			g_Au.Log("DELETE atoms done");
 	}
@@ -4107,7 +4302,7 @@ void DtDb::LoadAssignedAtoms()
 								QString logmsg = QString("Calling PostCriticalUpdates");
 								g_Au.Log(logmsg);
 							}
-							g_AuDb.PostCriticalUpdates();
+							SaveArrivedSoon((*it).m_Traveler);
 							if(g_Au.m_LogMessages & LOG_Travel)
 							{
 								QString logmsg = QString("Call to PostCriticalUpdates done");
@@ -4291,7 +4486,7 @@ void DtDb::LoadAssignedAtoms()
 							QString logmsg = QString("Calling PostCriticalUpdates");
 							g_Au.Log(logmsg);
 						}
-						g_AuDb.PostCriticalUpdates();
+						SaveArrivedSoon((*it).m_TeleportId);
 						if(g_Au.m_LogMessages & LOG_Travel)
 						{
 							QString logmsg = QString("Call to PostCriticalUpdates done");
@@ -5167,7 +5362,7 @@ void DtDb::TravelerDeparted(AuId traveler, AuId origSystem, AuId destSystem, AuI
 	m_muAtomTransactions.lock();
 	m_DepartingTravelers.append(trav);
 	m_muAtomTransactions.unlock();
-	g_AuDb.PostCriticalUpdates();		// This needs to trigger an update right away.
+	g_AuDb.PostHandoffUpdates();
 }
 
 void DtDb::TravelerDepartedGalaxyLoc(AuId traveler, AuId origSystem, AuId destGalaxy, AuPoint destGalaxyLoc)
@@ -5181,7 +5376,7 @@ void DtDb::TravelerDepartedGalaxyLoc(AuId traveler, AuId origSystem, AuId destGa
 	m_muAtomTransactions.lock();
 	m_DepartingTravelers.append(trav);
 	m_muAtomTransactions.unlock();
-	g_AuDb.PostCriticalUpdates();		// This needs to trigger an update right away.
+	g_AuDb.PostHandoffUpdates();
 }
 
 void DtDb::TravelerDepartedStargate(AuId traveler, AuId origSystem, AuId destGalaxy, AuPoint destGalaxyLoc)
@@ -5195,7 +5390,7 @@ void DtDb::TravelerDepartedStargate(AuId traveler, AuId origSystem, AuId destGal
 	m_muAtomTransactions.lock();
 	m_DepartingTravelers.append(trav);
 	m_muAtomTransactions.unlock();
-	g_AuDb.PostCriticalUpdates();		// This needs to trigger an update right away.
+	g_AuDb.PostHandoffUpdates();
 }
 
 void DtDb::SpawnAtom(AuId personOrShip, quint32 empireId, AuId spawnCity, AuId spawnShip, AuId arena, quint8 galaxy)
@@ -5208,7 +5403,7 @@ void DtDb::SpawnAtom(AuId personOrShip, quint32 empireId, AuId spawnCity, AuId s
 	m_muAtomTransactions.lock();
 	m_SpawningAtoms.append(spawn);
 	m_muAtomTransactions.unlock();
-	g_AuDb.PostCriticalUpdates();		// This needs to trigger an update right away.
+	g_AuDb.PostHandoffUpdates();
 }
 
 void DtDb::HengeTeleportAtom(AuHengeTeleportAtom hengeTel)
@@ -5217,7 +5412,7 @@ void DtDb::HengeTeleportAtom(AuHengeTeleportAtom hengeTel)
 	m_muAtomTransactions.lock();
 	m_DepartingHengeTeleport.append(hengeTel);
 	m_muAtomTransactions.unlock();
-	g_AuDb.PostCriticalUpdates();		// This needs to trigger an update right away.
+	g_AuDb.PostHandoffUpdates();
 }
 
 void DtDb::HengeTeleportArrived(AuHengeTeleportAtom hengeTel)

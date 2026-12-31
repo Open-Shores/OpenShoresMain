@@ -68,6 +68,10 @@ public:
 	void RequeueAtomTransactions(const AuIdList& added, const AuIdList& changed, const AuIdList& deleted,
 			const AuIdList& departed);
 
+	void TakeAtomTransactions(const QSet<AuId>& ids, AuIdList& added, AuIdList& changed, AuIdList& deleted);
+	QSet<AuId> PendingAddedAtoms() const;
+	void PostHandoffUpdates();
+
 	inline bool AtomIdsNeedRestock() const
 	{
 		return m_RestockAtomCount ? false : true;
@@ -669,6 +673,7 @@ public:
 	AuIdList				m_DeletedAtomIds;		// Atoms that have been deleted.
 	AuIdList				m_DepartedAtoms;		// Atoms that have departed this server.
 	bool					m_HasCriticalUpdates;	// true requires db update asap
+	bool					m_HasHandoffUpdates;
 };
 
 #define g_AuDb		((AuDbGlobal&)(*gp_AuGlobal))

@@ -19,6 +19,7 @@ AuDbGlobal::AuDbGlobal(const QString& appName, const QString& company, AuGlobal:
 	AuGlobal(appName, company, mode, data, ether)
 {
 	m_HasCriticalUpdates = false;
+	m_HasHandoffUpdates = false;
 	m_RestockAtomCount = 0;				// ids in unused stock
 
 	m_NextEmpireId = 0;					// 0=invalid
@@ -643,6 +644,48 @@ void AuDbGlobal::RequeueAtomTransactions(const AuIdList& added, const AuIdList& 
 	for(AuIdList::const_iterator it = departed.cbegin(); it != departed.cend(); it++)
 		if(!m_AddedAtomIds.contains(*it) && !m_ChangedAtomSet.contains(*it) && !m_DeletedAtomIds.contains(*it))
 			m_DepartedAtoms.AddIfUnique(*it);
+	m_muAtomTransactions.unlock();
+}
+
+void AuDbGlobal::TakeAtomTransactions(const QSet<AuId>& ids, AuIdList& added, AuIdList& changed, AuIdList& deleted)
+{
+	m_muAtomTransactions.lock();
+	NextDbChangeGeneration();
+	AuIdList keep;
+	for(AuIdList::const_iterator it = m_AddedAtomIds.cbegin(); it != m_AddedAtomIds.cend(); it++)
+		(ids.contains(*it) ? added : keep).append(*it);
+	m_AddedAtomIds = keep;
+	keep.clear();
+	for(AuIdList::const_iterator it = m_ChangedAtomIds.cbegin(); it != m_ChangedAtomIds.cend(); it++)
+		(ids.contains(*it) ? changed : keep).append(*it);
+	m_ChangedAtomIds = keep;
+	for(AuIdList::const_iterator it = changed.cbegin(); it != changed.cend(); it++)
+		m_ChangedAtomSet.remove(*it);
+	keep.clear();
+	for(AuIdList::const_iterator it = m_DeletedAtomIds.cbegin(); it != m_DeletedAtomIds.cend(); it++)
+		(ids.contains(*it) ? deleted : keep).append(*it);
+	m_DeletedAtomIds = keep;
+	m_muAtomTransactions.unlock();
+}
+
+QSet<AuId> AuDbGlobal::PendingAddedAtoms() const
+{
+	QSet<AuId> added;
+	m_muAtomTransactions.lock();
+	for(AuIdList::const_iterator it = m_AddedAtomIds.cbegin(); it != m_AddedAtomIds.cend(); it++)
+		added.insert(*it);
+	m_muAtomTransactions.unlock();
+	return added;
+}
+
+void AuDbGlobal::PostHandoffUpdates()
+{
+	static const bool s_HandoffSave = qEnvironmentVariableIntValue("AU_HANDOFF_SAVE") > 0;
+	m_muAtomTransactions.lock();
+	if(s_HandoffSave && IsSceneWorker())
+		m_HasHandoffUpdates = true;
+	else
+		m_HasCriticalUpdates = true;
 	m_muAtomTransactions.unlock();
 }
 
