@@ -2974,7 +2974,8 @@ void DtSceneServer::ClientPositionUpdate(bool atRest, float headTilt, AuAtomPos&
 					parentAlso = false;
 					settleRejected = true;
 				}
-				else if(!PlausibleReport(system, person, pos, vec, reportSeconds, jump))
+				else if((pos.ParentId() != parent->Id() && pos.ParentId() == m_Pos.ParentId()) ||	// Sent before they knew we moved them.
+						!PlausibleReport(system, person, pos, vec, reportSeconds, jump))
 				{
 					person->ForcePos(person->Pos());
 					updatePerson = false;
