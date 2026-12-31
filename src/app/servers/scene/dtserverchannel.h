@@ -230,6 +230,22 @@ public:
 		return hasExcess;
 	}
 
+	inline bool HasSystemLoaded(const AuId& systemId) const
+	{
+		m_SubStatusLock.lockForRead();
+		bool isLoaded = m_SubSystemClients.find(systemId) != m_SubSystemClients.cend();
+		m_SubStatusLock.unlock();
+		return isLoaded;
+	}
+
+	inline quint32 SectorsLoaded() const
+	{
+		m_SubStatusLock.lockForRead();
+		quint32 sectors = m_SubSectorsLoaded;
+		m_SubStatusLock.unlock();
+		return sectors;
+	}
+
 	inline unsigned int Id() const
 	{
 		return m_Id;
@@ -707,6 +723,7 @@ private:
 	QString								m_SubNetName;			// sub server name for internet client access
 	quint16								m_SubNetPort;			// sub server port for internet client access
 	AuPlayerOnlineStatusVector			m_SubPlayers;			// status about all players attached to subordinate worker(s)
+	quint32								m_SubSectorsLoaded;
 	quint8								m_SubServerMode;		// subordinate server mode: 0=Master, 1=Manager, 2=Worker
 	unordered_map<AuId, AuSystemStatus, AuIdHash> 		m_SubSystemClients;		// Status of individual systems assigned to system clients
 	quint32								m_SubTickTime;			// tick time. 0xffffffff until at least one P_Status received.

@@ -40,6 +40,7 @@ DtServerChannel::DtServerChannel(unsigned int id, int socketDesc,
 	m_SubAtomLoad = 0;
 	m_SubAtomMgrs = 1;
 	m_SubNetPort = 0;
+	m_SubSectorsLoaded = 0;
 	m_SubServerMode = 0;				// subordinate server mode: 0=Master, 1=Manager, 2=Worker
 	m_SubTickTime = 0xffffffff;			// tick time
 	m_SubWorkers = 0;		// number of scene worker attached to manager
@@ -1261,6 +1262,12 @@ void DtServerChannel::ReadPacket(const QByteArray& ba, QTcpSocket& /*tcpSocket*/
 				block >> sstat.m_Clients;
 				block >> sstat.m_Tick;
 				m_SubSystemClients.insert(pair<AuId, AuSystemStatus>(idSystem, sstat));
+			}
+			if(serverMode == 1)
+			{
+				m_SubSectorsLoaded = 0xffffffff;
+				if(!block.atEnd())
+					block >> m_SubSectorsLoaded;
 			}
 			m_SubCheckInTime = AuTime::Now();
 			bool readinessChanged = wasReady != (m_SubTickTime != 0xffffffff);

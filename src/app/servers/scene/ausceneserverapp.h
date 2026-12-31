@@ -691,6 +691,20 @@ public:
 
 	float AverageWorkerLoadAverage() const;
 
+	void CheckGates();
+
+	void CheckSectorsLoaded();
+
+	inline bool GatesOpen() const
+	{
+		return !g_Au.IsSceneMaster() || m_GatesOpen.loadAcquire();
+	}
+
+	inline quint32 SectorsLoaded() const
+	{
+		return (quint32)m_SectorsLoaded.loadAcquire();
+	}
+
 	unsigned int AverageWorkerTickTime() const;
 
 	inline DtDb::DBSTATUS DbStatus() const
@@ -1732,6 +1746,11 @@ private:
 	QHash<quint32, qint64>				m_SunParkSince;
 	QHash<quint32, int>					m_SunParkResends;
 	QHash<quint32, qint64>				m_LimboSuspectAt;
+	QAtomicInt							m_GatesOpen;
+	QAtomicInt							m_SectorsLoaded;
+	QElapsedTimer						m_tmGates;
+	QElapsedTimer						m_tmGateCheck;
+	unordered_map<AuId, bool, AuIdHash>	m_SystemsSeenLoaded;
 	AuElapsedTimer						m_tmUnload;				// Time of last unload of unused data.
 	AuTime								m_tmUp;					// Time this object was constructed. For uptime.
 

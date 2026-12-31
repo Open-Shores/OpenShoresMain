@@ -89,6 +89,9 @@ private:
 	DEFERTYPE							m_DeferType;
 	AuId								m_DeferAtom;			// Atom id in the call to EstDeferred
 	bool								m_SceneConnectedOnce;	// True after we have connected to a scene worker server.
+	bool								m_AwaitEntry;
+	bool								m_EntryTold;
+	QElapsedTimer						m_tmEntryRetry;
 
 	// Comm, data transmit stream and datagram buffers.
 	bool								m_InitSyncDone;			// true if the initial sync is complete
@@ -647,6 +650,11 @@ public:
 	inline bool IsInitSyncComplete() const
 	{
 		return m_InitSyncDone;
+	}
+
+	inline bool IsAwaitingEntry() const
+	{
+		return m_AwaitEntry;
 	}
 
 	bool IsSceneConnected() const;
@@ -1731,6 +1739,8 @@ protected slots:
 	void StartNewAvatarError(unsigned char reason);
 
 private:
+	void EntryRefused();
+
 	void ReturnToSceneMaster();
 
 	// 'avatarIndex' must be 0 to 5. Should index an empty avatar slot.
@@ -1773,6 +1783,8 @@ signals:
 	void BdLibraryUpdated();
 
 	void BrokerShipment(AuShipment shipment);
+
+	void EntryClosed();
 
 	void BrokerShipmentsClear();
 

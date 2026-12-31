@@ -417,6 +417,13 @@ void AuIntroAvatarWidget::Enter()
 	emit EnterHazeron(m_UnitId);
 }
 
+void AuIntroAvatarWidget::EntryClosed()
+{
+	m_Delete->setEnabled(true);
+	m_Enter->setEnabled(true);
+	m_Save->setEnabled(true);
+}
+
 void AuIntroAvatarWidget::Delete()
 {
 	AuId deleteId(m_UnitId);
@@ -660,6 +667,7 @@ AuIntroChooseAvatar::AuIntroChooseAvatar(QWidget* parent) : QWidget(parent)
 		m_Avatar[av]->setVisible(false);
 		alay->addWidget(m_Avatar[av]);
 		connect(m_Avatar[av], SIGNAL(Selected(int)), SLOT(AvatarSelected(int)));
+		connect(auApp, SIGNAL(EntryClosed()), m_Avatar[av], SLOT(EntryClosed()));
 		connect(m_Avatar[av], SIGNAL(NewDNA3(int)), SLOT(AvatarNewDNA3(int)));
 		connect(m_Avatar[av], SIGNAL(NewDNA4(int)), SLOT(AvatarNewDNA4(int)));
 		connect(m_Avatar[av], SIGNAL(EnterHazeron(AuId)), SIGNAL(AvatarLogin(AuId)));
@@ -998,6 +1006,7 @@ AuIntroSoloAvatar::AuIntroSoloAvatar(QWidget* parent) : QWidget(parent)
 		m_Avatar[av]->setVisible(false);
 		alay->addWidget(m_Avatar[av]);
 		connect(m_Avatar[av], SIGNAL(Selected(int)), SLOT(AvatarSelected(int)));
+		connect(auApp, SIGNAL(EntryClosed()), m_Avatar[av], SLOT(EntryClosed()));
 		connect(m_Avatar[av], SIGNAL(NewDNA3(int)), SLOT(AvatarNewDNA3(int)));
 		connect(m_Avatar[av], SIGNAL(NewDNA4(int)), SLOT(AvatarNewDNA4(int)));
 		connect(m_Avatar[av], SIGNAL(EnterHazeron(AuId)), SIGNAL(AvatarLogin(AuId)));
@@ -1668,6 +1677,7 @@ AuIntroCreateAvatar::AuIntroCreateAvatar(QWidget* parent) : QWidget(parent)
 	m_Load->setToolTip(QObject::tr("<b>Load Avatar...</b><br>"
 				"Loads avatar settings from a .chr file."));
 	connect(m_Load, SIGNAL(clicked()), SLOT(Load()));
+	connect(auApp, SIGNAL(EntryClosed()), SLOT(EntryClosed()));
 
 	m_Save = new QToolButton(this);
 	m_Save->setAutoRaise(true);
@@ -1834,6 +1844,17 @@ void AuIntroCreateAvatar::Enter()
 	m_ResetDNA->setEnabled(false);
 	m_Save->setEnabled(false);
 	emit NewAvatarLogin(m_AvatarIndex);
+}
+
+void AuIntroCreateAvatar::EntryClosed()
+{
+	m_BackButton->setEnabled(true);
+	m_EmpireDNA->setEnabled(true);
+	m_Load->setEnabled(true);
+	m_RandomDNA->setEnabled(true);
+	m_ResetDNA->setEnabled(true);
+	m_Save->setEnabled(true);
+	EnableControls();
 }
 
 void AuIntroCreateAvatar::Load()
@@ -2388,6 +2409,7 @@ AuIntroCreateAvatar4::AuIntroCreateAvatar4(QWidget* parent) : QWidget(parent)
 	m_CreateDNA->setToolTip(QObject::tr("<b>Create DNA...</b><br>"
 				"Creates a new avatar DNA."));
 	connect(m_CreateDNA, SIGNAL(clicked()), SLOT(CreateDNA()));
+	connect(auApp, SIGNAL(EntryClosed()), SLOT(EntryClosed()));
 
 	m_EmpireDNA = new QToolButton(this);
 	m_EmpireDNA->setAutoRaise(true);
@@ -2574,6 +2596,14 @@ void AuIntroCreateAvatar4::UpdateGL()
 	else
 		m_AvatarSampleRendered++;
 	m_AvatarSample->update();
+}
+
+void AuIntroCreateAvatar4::EntryClosed()
+{
+	m_BackButton->setEnabled(true);
+	m_EmpireDNA->setEnabled(true);
+	m_CreateDNA->setEnabled(true);
+	EnableControls();
 }
 
 void AuIntroCreateAvatar4::Enter()

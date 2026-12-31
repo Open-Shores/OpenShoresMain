@@ -16,6 +16,7 @@ AuClientFrame::AuClientFrame(QWidget *parent) : AuDesignerFrame(parent)
 	m_Intro = new AuIntro();
 	connect(m_Intro, SIGNAL(LoginOk()), auApp, SLOT(LoginSucceeded()));
 	connect(m_Intro, SIGNAL(AvatarLogin(AuId)), auApp, SLOT(StartSceneCommunications(AuId)));
+	connect(auApp, SIGNAL(EntryClosed()), m_Intro, SLOT(HideWaitInfoMsg()));
 #if defined(INTRO_SOLO_TOO)
 	connect(m_Intro, SIGNAL(AvatarSolo(AuId)), auApp, SLOT(StartSolitaire(AuId)));
 #endif

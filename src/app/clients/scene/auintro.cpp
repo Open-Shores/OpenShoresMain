@@ -439,7 +439,7 @@ void AuIntro::LoggedIn()
 
 void AuIntro::Logout()
 {
-	if(m_Pages->currentIndex() != m_ChooseAvatarIdx || auApp->RunState() != AuApp::LoggedInInit)
+	if(m_Pages->currentIndex() != m_ChooseAvatarIdx || auApp->RunState() != AuApp::LoggedInInit || auApp->IsAwaitingEntry())
 		return;
 
 	auApp->Logout();

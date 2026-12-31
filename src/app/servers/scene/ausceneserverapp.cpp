@@ -130,6 +130,7 @@ AuSceneServerApp::AuSceneServerApp(int& argc, char** argv) : QCoreApplication(ar
 	m_timer = 0;
 	m_tMailClient = 0;
 	m_tmUp.Set();
+	m_tmGates.start();
 	m_tTrash = 0;
 	m_UdpReader = 0;
 	m_UdpBytesRx = 0;	// count of udp bytes received
@@ -1396,6 +1397,8 @@ void AuSceneServerApp::UpdateStats()
 
 	if(g_Au.IsSceneMaster())
 	{
+		CheckGates();
+
 		// Scene master does nothing more here if no sectors have been assigned to managers. This prevents excess work during the
 		// loading phase while starting up.
 		m_AssignmentsLock.lock();
@@ -1407,6 +1410,8 @@ void AuSceneServerApp::UpdateStats()
 	}
 	else if(g_Au.IsSceneManager())
 	{
+		CheckSectorsLoaded();
+
 		// Scene manager does nothing more here if no solar systems have been assigned to workers. This prevents excess work
 		// during the loading phase while starting up.
 		m_AssignmentsLock.lock();
@@ -4028,6 +4033,129 @@ float AuSceneServerApp::AverageWorkerLoadAverage() const
 	return totalLoad/serverCount;
 }
 
+void AuSceneServerApp::CheckSectorsLoaded()
+{
+	if(!g_Au.IsSceneManager() || DbStatus() != DtDb::Loaded)
+		return;
+	if(m_tmGateCheck.isValid() && m_tmGateCheck.elapsed() < 10 * d_MSecPerSec)
+		return;
+	m_tmGateCheck.start();
+
+	AuIdList sectorIds;
+	m_rwAtomManagers.lockForRead();
+	for(unordered_map<AuId, AuMySector, AuIdHash>::const_iterator si = m_MySectors.cbegin(); si != m_MySectors.cend(); si++)
+		sectorIds.append((*si).first);
+	m_rwAtomManagers.unlock();
+	if((quint32)sectorIds.count() <= SectorsLoaded())
+		return;
+
+	const unordered_map<unsigned int, DtServerChannel*>& servers = m_ServerChannel.LockServerList(__FILE__, __LINE__);
+	m_AssignmentsLock.lock();
+	for(unordered_map<AuId, AuSystemAssignment, AuIdHash>::const_iterator ai = m_SystemAssignments.cbegin();
+			ai != m_SystemAssignments.cend(); ai++)
+	{
+		if(m_SystemsSeenLoaded.find((*ai).first) != m_SystemsSeenLoaded.end())
+			continue;
+		unordered_map<unsigned int, DtServerChannel*>::const_iterator it = servers.find((*ai).second.m_toServer.m_Id);
+		if(it != servers.cend() && !(*it).second->isFinished() && (*it).second->HasSystemLoaded((*ai).first))
+			m_SystemsSeenLoaded[(*ai).first] = true;
+	}
+	m_AssignmentsLock.unlock();
+	m_ServerChannel.UnlockServerList(__FILE__, __LINE__);
+
+	int waiting = 0;
+	AuIdList systemIds;
+	AuEther& ether = g_Au.LockEtheriumDelete();
+	for(AuIdList::const_iterator si = sectorIds.cbegin(); si != sectorIds.cend(); si++)
+	{
+		const DaSector* sector = dynamic_cast<const DaSector*>(ether.FindNormalAtom(*si));
+		if(!sector)
+		{
+			waiting++;
+			continue;
+		}
+		DaAtomList systems;
+		sector->ListAssignableSolarSystems(systems);
+		for(DaAtomList::const_iterator it = systems.cbegin(); it != systems.cend(); it++)
+			systemIds.append((*it)->Id());
+	}
+	g_Au.UnlockEtheriumDelete();
+
+	m_AssignmentsLock.lock();
+	for(AuIdList::const_iterator it = systemIds.cbegin(); it != systemIds.cend(); it++)
+		if(m_SystemsSeenLoaded.find(*it) == m_SystemsSeenLoaded.end())
+			waiting++;
+	m_AssignmentsLock.unlock();
+	if(waiting)
+		return;
+
+	if(!SectorsLoaded())
+		g_Au.Log(QString("Gates: all %1 systems in %2 sectors loaded after %3 s.").arg(systemIds.count()).arg(sectorIds.count())
+				.arg(m_tmGates.elapsed() / d_MSecPerSec));
+	m_SectorsLoaded.storeRelease(sectorIds.count());
+	RequestStatusUpdate();
+}
+
+void AuSceneServerApp::CheckGates()
+{
+	if(GatesOpen())
+		return;
+	if(m_tmGateCheck.isValid() && m_tmGateCheck.elapsed() < 5 * d_MSecPerSec)
+		return;
+	m_tmGateCheck.start();
+
+	bool limitOk = false;
+	int limitMinutes = qEnvironmentVariableIntValue("AU_GATE_MINUTES", &limitOk);
+	if(!limitOk || limitMinutes < 0)
+		limitMinutes = 120;
+	const qint64 secs = m_tmGates.elapsed() / d_MSecPerSec;
+	if(secs >= (qint64)limitMinutes * 60)
+	{
+		m_GatesOpen.storeRelease(1);
+		g_Au.Log(QString("Gates: open after %1 s, time limit reached.").arg(secs));
+		return;
+	}
+	if(DbStatus() != DtDb::Loaded)
+		return;
+
+	QMap<unsigned int, quint32> managers;
+	const unordered_map<unsigned int, DtServerChannel*>& servers = m_ServerChannel.LockServerList(__FILE__, __LINE__);
+	for(unordered_map<unsigned int, DtServerChannel*>::const_iterator it = servers.cbegin(); it != servers.cend(); it++)
+		if(!(*it).second->isFinished() && (*it).second->IsSceneManager())
+			managers.insert((*it).first, (*it).second->SectorsLoaded());
+	m_ServerChannel.UnlockServerList(__FILE__, __LINE__);
+	if(managers.isEmpty())
+		return;
+
+	unsigned int assigned = 0;
+	for(QMap<unsigned int, quint32>::const_iterator mi = managers.cbegin(); mi != managers.cend(); mi++)
+	{
+		const unsigned int sectors = CountAssignedTo(mi.key());
+		if(mi.value() < sectors)
+			return;
+		assigned += sectors;
+	}
+	if(!assigned)
+	{
+		unordered_map<AuId, int, AuIdHash> assignable;
+		DaAtomList galaxies;
+		AuEther& ether = g_Au.LockEtheriumDelete();
+		ether.ListGalaxies(galaxies);
+		for(DaAtomList::const_iterator gi = galaxies.cbegin(); gi != galaxies.cend(); gi++)
+		{
+			const DaGalaxy* galaxy = dynamic_cast<const DaGalaxy*>(*gi);
+			if(galaxy)
+				galaxy->ListAssignableSectorIds(assignable);
+		}
+		g_Au.UnlockEtheriumDelete();
+		if(!assignable.empty())
+			return;
+	}
+
+	m_GatesOpen.storeRelease(1);
+	g_Au.Log(QString("Gates: open after %1 s, %2 sectors loaded.").arg(secs).arg(assigned));
+}
+
 // Called when a channel to a subordinate server has closed.
 // All work assigned to that server needs to be reassigned.
 void AuSceneServerApp::ServerChannelClosed(unsigned int serverId)
@@ -4078,6 +4206,7 @@ void AuSceneServerApp::ServerChannelClosed(unsigned int serverId)
 				}
 
 				// Remove the assignment record.
+				m_SystemsSeenLoaded.erase((*it).first);
 				it = m_SystemAssignments.erase(it);
 			}
 			else

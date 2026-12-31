@@ -244,6 +244,8 @@ AuApp::AuApp(int& argc, char** argv) : QApplication(argc, argv), m_KeyFilter(thi
 	m_NewGalaxy = ShoresOfHazeron;
 	m_NewProximity = 0;
 	m_SceneConnectedOnce = false;
+	m_AwaitEntry = false;
+	m_EntryTold = false;
 	m_tChatChannel = 0;		// Client communication with server.
 	m_tSceneChannel = 0;	// Client communication with server.
 	m_UdpSequence = 0;
@@ -414,6 +416,8 @@ void AuApp::Logout()
 			RunState() != LoggedInWait &&
 			RunState() != InitWait)
 		return;
+	m_AwaitEntry = false;
+	m_tmEntryRetry.invalidate();
 
 	// Notify scene server and change run state.
 	SceneLogout();
@@ -478,6 +482,17 @@ void AuApp::StartSceneClientThread()
 
 void AuApp::TestClientConnection()
 {
+	if(m_tmEntryRetry.isValid())
+	{
+		if(m_tmEntryRetry.elapsed() < 20 * d_MSecPerSec)
+			return;
+		m_tmEntryRetry.invalidate();
+		ReturnToSceneMaster();
+		m_Model->ConnectionEstablished();
+		SceneLogin();
+		return;
+	}
+
 	// If the client thread has not been allocated yet, we've never been connected.
 	if(!m_tSceneChannel)
 		return;
@@ -496,7 +511,7 @@ void AuApp::TestClientConnection()
 		g_Au.ResetSceneServer();
 		StartSceneClientThread();
 
-		if(RunState() == LoggedIn || RunState() == LoggedInWait)
+		if(RunState() == LoggedIn || RunState() == LoggedInWait || m_AwaitEntry)
 		{
 			if(g_Au.m_LogMessages & LOG_ConnectDisconnect)
 				g_Au.Log(g_Au.CacheApp() + "/soh.txt", QString("App: Connection lost, logging in again."));
@@ -842,13 +857,16 @@ void AuApp::StartSceneCommunications(AuId personId)
 	if(g_Au.m_LogMessages & LOG_ConnectDisconnect)
 		g_Au.Log(g_Au.CacheApp() + "/soh.txt", QString("App: Start scene communications"));
 
+	if(m_AwaitEntry)
+		return;
+
 	// Select the current active unit, which will be null for new avatars until we get the InitSucceeded signal.
 	DgData& gd = g_Au.LockDataForWrite();
 	gd.SetActiveUnit(personId);
 	g_Au.UnlockData();
 
 	if(!personId.IsNull())
-		SetRunState(LoggedIn);
+		m_AwaitEntry = true;
 	else
 		SetRunState(LoggedInWait);
 
@@ -1464,6 +1482,12 @@ void AuApp::LoggedOut()
 // We receive this call when DtClient verification of our login info fails.
 void AuApp::LoginFailed(quint8 errCode)
 {
+	if(errCode == 2)
+	{
+		EntryRefused();
+		return;
+	}
+
 	AuFrame* frame = Frame();
 	if(frame)
 		frame->StopThreads();
@@ -1499,6 +1523,31 @@ void AuApp::LoginFailed(quint8 errCode)
 	}
 
 	closeAllWindows();
+}
+
+void AuApp::EntryRefused()
+{
+	if(sender() && sender() != m_tSceneChannel)
+		return;
+	if(g_Au.m_LogMessages & LOG_ConnectDisconnect)
+		g_Au.Log(g_Au.CacheApp() + "/soh.txt", QString("App: Server is still starting up, run state %1.").arg(RunState()));
+	const QString msg = tr("The server is still starting up, try again in a few minutes.");
+	m_AwaitEntry = false;
+	if(RunState() == LoggedIn)
+	{
+		StopThreads();
+		m_tmEntryRetry.start();
+		if(m_EntryTold)
+			return;
+		m_EntryTold = true;
+	}
+	else
+	{
+		ReturnToSceneMaster();
+		SetRunState(LoggedInInit);
+		emit EntryClosed();
+	}
+	QMessageBox::information(Frame(), g_Au.ApplicationName(), msg);
 }
 
 void AuApp::ConnectionEstablished()
@@ -1762,13 +1811,22 @@ void AuApp::SceneLoggedIn()
 	if(g_Au.m_LogMessages & LOG_ConnectDisconnect)
 		g_Au.Log(g_Au.CacheApp() + "/soh.txt", QString("App: Client thread logged in, defer type %1.").arg(m_DeferType));
 
+	if(m_AwaitEntry)
+	{
+		m_AwaitEntry = false;
+		SetRunState(LoggedIn);
+	}
+
 	// The current scene server has changed. Reset the model's list of empire records that have been requested. Maybe this new
 	// server can resolve those requests.
 	ForgetEmpireRequests();
 
 	// We get a chat port number when we connect to a scene worker server.
 	if(g_Au.ChatPort())
+	{
 		m_SceneConnectedOnce = true;
+		m_EntryTold = false;
+	}
 
 	//qDebug("AuApp::SceneLoggedIn");
 

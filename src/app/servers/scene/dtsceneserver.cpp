@@ -948,6 +948,24 @@ void DtSceneServer::ReadPacket(const QByteArray& ba, QTcpSocket& tcpSocket)
 			AuId idUnits[6];
 			if(g_Au.IsPlayerLoggedIn(idPlayer, confirmNum, idUnits, m_AccountType, m_AccountExpiry))
 			{
+				if((status & 0x08) && !auSceneServerApp->GatesOpen() && !AcctIsAgent(m_AccountType))
+				{
+					m_AccountType = ACCT_Count;
+					m_confirmNum = 0;
+					m_idPlayer = 0;
+					m_idUnit = AuId(0);
+
+					QByteArray ba;
+					QDataStream out(&ba, QIODevice::WriteOnly);
+					out.setVersion(QDataStream::Qt_4_1);
+					out << (quint8)DtSceneServerPacket::PL_LoginFailure;
+					out << (quint8)2;
+					SendPacket(ba);
+					Disconnect();
+					g_Au.LogConnect(auSceneServerApp->LoginName(), QString("SCENE:%99 Gates closed, player %1 turned away.")
+							.arg(idPlayer).arg(m_Id));
+					break;
+				}
 				m_tmLoginCheck.start();
 
 				// Emit a signal to insure no other channels are open to the player.
@@ -1683,7 +1701,7 @@ void DtSceneServer::DeferClient()
 	if(m_QueryReason == QUERY_RetryDefer && m_tmDeferWait.isValid())
 	{
 		qint64 secs = m_tmDeferWait.elapsed() / d_MSecPerSec;
-		if(secs >= 60 && !m_LimboRescueAsked && g_Au.IsSceneMaster() && !m_idUnit.IsNull())
+		if(secs >= 60 && !m_LimboRescueAsked && g_Au.IsSceneMaster() && !m_idUnit.IsNull() && auSceneServerApp->GatesOpen())
 		{
 			m_LimboRescueAsked = true;
 			emit LimboSuspect(m_idUnit);

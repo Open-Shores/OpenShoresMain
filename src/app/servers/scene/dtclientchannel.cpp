@@ -1485,6 +1485,8 @@ void DtClientChannel::SendStatus()
 		out << (*it).second.m_Clients;
 		out << (*it).second.m_Tick;	// This value is in 1/2 millisecond increments. i.e. 100 = 50ms
 	}
+	if(g_Au.IsSceneManager())
+		out << auSceneServerApp->SectorsLoaded();
 	SendPacket(ba);
 }
 

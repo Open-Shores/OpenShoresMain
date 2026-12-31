@@ -108,7 +108,7 @@ void AuDesignerApp::SceneLogin()
 	quint32 confirmNum = gd.ConfirmationNumber();
 	AuId idUnit = gd.ClientUnitId();	// Id of unit the player will be controlling.
 	g_Au.UnlockData();
-	if(RunState() == LoggedInInit || RunState() == LoggedInWait || RunState() == InitWait)
+	if((RunState() == LoggedInInit && !IsAwaitingEntry()) || RunState() == LoggedInWait || RunState() == InitWait)
 		idUnit = AuId();
 	if(g_Au.m_LogMessages & LOG_ConnectDisconnect)
 		g_Au.Log(g_Au.CacheApp() + "/soh.txt", QString("App: Scene login, player %1, logged in %2, sceneConnected %3")
@@ -125,6 +125,8 @@ void AuDesignerApp::SceneLogin()
 		status |= 0x01;
 	if(!SceneConnectedOnce())
 		status |= 0x04;	// First scene connection.
+	if(RunState() != LoggedInInit || IsAwaitingEntry())
+		status |= 0x08;
 
 	// Include scene version.
 	QString sver(AuUtil::SceneVersion());

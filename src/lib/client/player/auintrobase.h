@@ -136,6 +136,7 @@ public:
 protected slots:
 	void Delete();
 	void Enter();
+	void EntryClosed();
 	void Save();
 	void Select();
 	void SelectDNA3();
@@ -311,6 +312,7 @@ public:
 public slots:
 	void EnableControls();
 	void EnterNewAvatar();				// Proceed with entry into hazeron with new avatar.
+	void EntryClosed();
 	void PoseChanged(int index);
 	virtual void setVisible(bool visible);
 	void UpdateGL();
@@ -375,6 +377,7 @@ public:
 public slots:
 	void EnableControls();
 	void EnterNewAvatar();				// Proceed with entry into hazeron with new avatar.
+	void EntryClosed();
 	void MouthChanged(int index);
 	void PoseChanged(int index);
 	virtual void setVisible(bool visible);
