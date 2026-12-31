@@ -1154,6 +1154,7 @@ public slots:
 	void ScDesignExchangeUnpublishedUp(quint32 designId);
 
 	void FinalizeSystem(AuId systemId);
+	void FinishStrandedSystem(AuId systemId, bool hasStar, bool occupied);
 
 	void SectorDecayedDown(AuId sectorId);
 

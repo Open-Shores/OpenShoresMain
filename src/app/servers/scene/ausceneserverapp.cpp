@@ -754,6 +754,9 @@ void AuSceneServerApp::StartThreads()
 				Qt::QueuedConnection);
 		connect(m_tDb, SIGNAL(AssignedSolarSystemLoaded(AuId)), SLOT(AssignedSolarSystemLoaded(AuId)),
 				Qt::QueuedConnection);
+		connect(m_tDb, SIGNAL(StrandedSector(AuId)), SLOT(FinalizeSystem(AuId)), Qt::QueuedConnection);
+		connect(m_tDb, SIGNAL(StrandedSystem(AuId, bool, bool)), SLOT(FinishStrandedSystem(AuId, bool, bool)),
+				Qt::QueuedConnection);
 
 		connect(m_tDb, SIGNAL(AtomHengeTeleported(AuHengeTeleportAtom)),
 				SLOT(HengeTeleportAtomUp(AuHengeTeleportAtom)),
@@ -9137,6 +9140,8 @@ void AuSceneServerApp::FinalizeSystem(AuId systemId)
 
 			// Generate the sector cube at the destination sector's location. This will cause it to get
 			// assigned to a scene manager.
+			unordered_map<AuId, int, AuIdHash> assignable;
+			galaxy->ListAssignableSectorIds(assignable);
 			m_rwNewSectors.lockForWrite();
 			galaxy->CreateSectorCubeAt(sector->Location(), m_NewSectors);
 			m_rwNewSectors.unlock();
@@ -9180,6 +9185,35 @@ void AuSceneServerApp::FinalizeSystem(AuId systemId)
 	}
 	else
 		qWarning() << "AuSceneServerApp::FinalizeSystem Has no effect on this server.";
+}
+
+void AuSceneServerApp::FinishStrandedSystem(AuId systemId, bool hasStar, bool occupied)
+{
+	if(occupied)
+		qDebug() << "AuSceneServerApp::FinishStrandedSystem" << systemId << "hasStar" << hasStar;
+	if(!hasStar)
+	{
+		FinalizeSystem(systemId);
+		return;
+	}
+	if(!g_Au.IsSceneManager())
+		return;
+
+	bool finished = false;
+	AuEther& ether = g_Au.LockEtheriumDelete();
+	DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(ether.FindNormalAtom(systemId));
+	if(system && IsSectorAssignedToMe(system->ParentId()))
+	{
+		system->SetFinal(true);
+		if(occupied)
+			system->SetLastPersonVisited();
+		system->SetModified(DaAtom::NOTIFY_Database);
+		g_AuDb.PostCriticalUpdates();
+		finished = true;
+	}
+	g_Au.UnlockEtheriumDelete();
+	if(finished)
+		SolarSystemFinal(systemId);
 }
 
 // This is the beginning of the trail when a person atom needs to respawn on a different server.

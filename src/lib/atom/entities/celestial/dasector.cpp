@@ -311,8 +311,6 @@ void DaSector::Init()
 		pSys->SetPosAndOrient(AuAtomPos(Id(), tSys));
 		ether->AddAtom(pSys);
 
-		// Notify the universe that a nu atom was added.
-		g_Au.AtomAdded(pSys->Id());
 		pSys->SetNormal();	// New atom is ready for normal thread processing.
 
 		// Solar systems that contain a ringworld must be finalized immediately. Then those ringworlds can create their
@@ -336,6 +334,9 @@ void DaSector::Init()
 				}
 			}
 		}
+
+		// Notify the universe that a nu atom was added.
+		g_Au.AtomAdded(pSys->Id());
 
 		// Only one black hole is created in the core sector. Remaining systems are normal solar systems.
 		coreBlackHole = false;

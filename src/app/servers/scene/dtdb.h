@@ -346,6 +346,8 @@ signals:
 	void ReloadInPlace(AuId atom, AuId parent);
 	void LimboRescueLater(AuId atom);
 	void AssignedSectorLoaded(AuId sectorId);
+	void StrandedSector(AuId sectorId);
+	void StrandedSystem(AuId systemId, bool hasStar, bool occupied);
 	void AssignedSolarSystemLoaded(AuId systemId);
 
 	// 'galaxy' is a GALAXY enum value

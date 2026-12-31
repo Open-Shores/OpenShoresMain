@@ -51,6 +51,38 @@
 #include <QSqlError>
 #include <QSqlQuery>
 
+struct AuStrandedSystem
+{
+	AuId m_System;
+	AuId m_Sector;
+	bool m_HasStar;
+	bool m_Occupied;
+};
+
+static QList<AuStrandedSystem> StrandedSystems(QSqlDatabase& db, const QStringList& sectorIds = QStringList())
+{
+	QList<AuStrandedSystem> stranded;
+	const QString occupied("SELECT idp FROM a_Sc UNION SELECT idp FROM a_Vehicle UNION SELECT idp FROM a_Person");
+	QString sq = QString("SELECT s.id,s.idp,EXISTS(SELECT 1 FROM a_Star t WHERE t.idp=s.id),s.id IN (%1) "
+			"FROM a_SolarSystem s WHERE s.final='f'").arg(occupied);
+	if(!sectorIds.isEmpty() && sectorIds.count() <= 200)
+		sq += QString(" AND s.idp IN (%1)").arg(sectorIds.join(','));
+	sq += QString(" AND s.id IN (SELECT idp FROM a_Star UNION %1);").arg(occupied);
+	QSqlQuery q(QString(), db);
+	if(!q.exec(sq))
+		qWarning("StrandedSystems FAILED '%s'", (const char*)q.lastError().text().toLatin1());
+	while(q.next())
+	{
+		AuStrandedSystem s;
+		s.m_System = AuId(q.value(0).toUInt());
+		s.m_Sector = AuId(q.value(1).toUInt());
+		s.m_HasStar = q.value(2).toBool();
+		s.m_Occupied = q.value(3).toBool();
+		stranded.append(s);
+	}
+	return stranded;
+}
+
 static bool RescueLimboRepairOn()
 {
 	static const bool s_On = qEnvironmentVariableIntValue("AU_LIMBO_REPAIR") > 0;
@@ -2928,6 +2960,10 @@ void DtDb::LoadAssignedAtoms()
 			// systems, and wormholes.
 			// Load the known Universe and Galaxy from the database.
 			g_Au.ClearEtherium();	// Start by clearing the current ether.
+			QList<AuStrandedSystem> stranded = StrandedSystems(db);
+			for(int si = stranded.count() - 1; si >= 0; si--)
+				if(!stranded.at(si).m_Occupied)
+					stranded.removeAt(si);
 			AuEther& ether = g_Au.LockEtheriumDelete();
 			DaUniverse* universe = LoadGalaxies(db, ether);
 			if(universe)
@@ -2945,6 +2981,13 @@ void DtDb::LoadAssignedAtoms()
 
 					// Load all sectors into the etherium.
 					DaSector::LoadSubatoms(ether, db, galaxy->Id(), LOAD_Systems);
+
+					for(QList<AuStrandedSystem>::const_iterator si = stranded.cbegin(); si != stranded.cend(); si++)
+					{
+						DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(ether.FindNormalAtom((*si).m_System));
+						if(system)
+							system->SetFinal(true);
+					}
 
 					// Delete sectors that are not needed.
 					AuIdList deletedSectors;	// output from DecaySectors. Nobody to notify.
@@ -2978,6 +3021,13 @@ void DtDb::LoadAssignedAtoms()
 			m_eDbStatus = Loaded;
 			//qDebug("DtDb::LoadAssignedAtoms - Master FinishedInit");
 			emit FinishedInit();
+
+			AuIdList strandedSectors;
+			for(QList<AuStrandedSystem>::const_iterator si = stranded.cbegin(); si != stranded.cend(); si++)
+				strandedSectors.AddIfUnique((*si).m_Sector);
+			g_Au.Log(QString("Stranded systems %1 in %2 sectors").arg(stranded.count()).arg(strandedSectors.count()));
+			for(AuIdList::const_iterator si = strandedSectors.cbegin(); si != strandedSectors.cend(); si++)
+				emit StrandedSector(*si);
 		}
 		else if(m_eDbStatus == Loaded)
 		{
@@ -3409,8 +3459,19 @@ void DtDb::LoadAssignedAtoms()
 
 		// Load each individual sector that is assigned to me.
 		AuIdList assignedSectorsLoaded;
+		QList<AuStrandedSystem> stranded;
 		if(anyChange)
 		{
+			QSet<AuId> haveSectors;
+			for(AuIdList::const_iterator sli = loaded.cbegin(); sli != loaded.cend(); sli++)
+				haveSectors.insert(*sli);
+			QStringList newSectors;
+			for(unordered_map<AuId, AuMySector, AuIdHash>::const_iterator it = idSectors.cbegin(); it != idSectors.cend(); it++)
+				if(!haveSectors.contains((*it).first))
+					newSectors.append(QString::number((*it).first.GetID()));
+			if(!newSectors.isEmpty())
+				stranded = StrandedSystems(db, newSectors);
+
 			// There were changes to the list of sectors assigned to me.
 			loaded.clear();		// We will update this entire list.
 			for(unordered_map<AuId, AuMySector, AuIdHash>::const_iterator it = idSectors.cbegin();
@@ -3457,6 +3518,16 @@ void DtDb::LoadAssignedAtoms()
 											<< "systems. That's too many but I'm going with it.";
 									galaxy->AddSectorLoc(sector->Id(), sector->Location());
 
+									for(int si = 0; si < stranded.count(); si++)
+									{
+										if(!stranded.at(si).m_HasStar || stranded.at(si).m_Sector != sector->Id())
+											continue;
+										DaAtom* atom = tempEther.FindNormalAtom(stranded.at(si).m_System);
+										DaSolarSystem* system = dynamic_cast<DaSolarSystem*>(atom);
+										if(system)
+											system->SetFinal(true);
+									}
+
 									// Transfer the sector and its subatoms from the temporary ether to the etherium.
 									DaAtomList sectorSubs;
 									tempEther.RemoveAtom(sector->Id(), sectorSubs);
@@ -3482,6 +3553,18 @@ void DtDb::LoadAssignedAtoms()
 		// Notify the app of any assigned sectors that were just loaded, for arriving spawn atoms that may be waiting for a planet.
 		for(AuIdList::const_iterator lsi = assignedSectorsLoaded.cbegin(); lsi != assignedSectorsLoaded.cend(); lsi++)
 			emit AssignedSectorLoaded(*lsi);
+
+		int strandedStars = 0;
+		int strandedOccupied = 0;
+		for(QList<AuStrandedSystem>::const_iterator si = stranded.cbegin(); si != stranded.cend(); si++)
+			if(assignedSectorsLoaded.contains((*si).m_Sector))
+			{
+				strandedStars += (*si).m_HasStar ? 1 : 0;
+				strandedOccupied += (*si).m_Occupied ? 1 : 0;
+				emit StrandedSystem((*si).m_System, (*si).m_HasStar, (*si).m_Occupied);
+			}
+		if(strandedStars || strandedOccupied)
+			g_Au.Log(QString("Unfinished systems with stars %1, occupied %2").arg(strandedStars).arg(strandedOccupied));
 	}
 	else
 	{
